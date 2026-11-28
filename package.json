@@ -1,0 +1,25 @@
+{
+  "name": "@zyneth/contracts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "compile": "node scripts/compile.mjs",
+    "test": "node --test --test-concurrency=1 test/*.test.mjs",
+    "check": "npm run compile && npm test"
+  },
+  "devDependencies": {
+    "@foundry-rs/anvil": "1.7.1",
+    "ethers": "6.17.0",
+    "solc": "0.8.39"
+  },
+  "dependencies": {
+    "@openzeppelin/contracts": "5.6.1"
+  },
+  "overrides": {
+    "tmp": "0.2.7"
+  }
+}

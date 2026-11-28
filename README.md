@@ -1,0 +1,57 @@
+# Zyneth contracts
+
+Individually owned, non-upgradeable portfolio vaults for Base. Each configured basket contains exactly five distinct assets: three crypto tokens and two tokenized stocks. USDC is settlement cash outside the basket.
+
+**Status:** initial contract implementation with local EVM tests. Not audited or deployed. Live Aerodrome, Uniswap v4, and aggregator adapters are not implemented in this package. No mainnet trading readiness is claimed.
+
+## Contracts
+
+- `ZynethAssetRegistry`: curated token categories, risk tiers, execution-adapter permissions, and an execution pause. Administration uses two-step ownership transfer. It cannot transfer vault assets.
+- `ZynethPortfolioVault`: one immutable owner; owner-submitted purchase and rebalance plans; measured input/output balance checks; expiring plans with expected nonces; direct in-kind withdrawals.
+- `ZynethVaultFactory`: deploys independent vaults and indexes them by owner. It cannot execute trades or withdraw for a user.
+- `IZynethSwapAdapter`: boundary for separately reviewed DEX adapters. The production contracts do not forward arbitrary router calldata directly.
+
+## Styles
+
+| Style | Registry policy |
+| --- | --- |
+| Safe | All five constituents must be classified `Established`. |
+| Volatile | Both tiers are allowed; at least one constituent must be classified `Speculative`. |
+
+Risk tiers are human-curated eligibility labels, not quantitative risk measurements or guarantees. The agent selects assets and quantities offchain; it has no signing authority. Classifications are immutable after registration; administrators may disable assets. New classifications require a new registry version. Existing holdings do not automatically change when an asset is disabled. Baskets are revalidated on each execution. There are no residency or KYC checks in these contracts.
+
+## Lifecycle
+
+1. Deploy the registry with the intended administrator and the verified Base USDC address. Review and register actual token contracts and production adapters. No tokens or adapters are preconfigured by this repository.
+2. The user calls `factory.createVault(tokens, style)`. The new vault has five configured constituents and no initial investment. Funding is separate from creation in this version.
+3. The user approves the exact deposit amount of USDC to their vault, then calls `execute(nextTokens, nextStyle, depositAmount, trades, expectedNonce, deadline)`.
+4. Each trade specifies an approved adapter, input/output token, exact input amount, minimum output amount, and adapter-specific data. Only settlement cash, existing constituents, and proposed constituents can be sold; outputs must be settlement cash or proposed constituents.
+5. All proposed constituents must have nonzero balances at completion. Removed constituents must have zero remaining balance. Funding, swaps, metadata, and the vault nonce roll back together if any check fails. Adapter allowances are reset to zero after every successful trade.
+6. The user can rebalance or change style using another complete, owner-authorized plan. Top-ups use the same entry point.
+7. `withdrawToken(token, amount)` transfers directly to the immutable owner. Withdrawing a configured constituent or USDC permanently closes trading; assets can then be withdrawn individually. Other tokens accidentally sent to the vault can be recovered without closing it. `close()` closes trading without touching any tokens.
+
+An execution pause, disabled asset, or disabled adapter never disables direct withdrawals. A token issuer can still freeze its own token; separate withdrawals allow other positions to be recovered. Withdrawals cannot override a token's transfer restrictions. Direct native-currency transfers are rejected, but forced native currency can be recovered by the owner.
+
+## Security boundaries
+
+- Exactly five **configured** constituents is not a guarantee that the vault address can hold only five token contracts. Anyone can transfer unsolicited assets to an address. USDC may remain as cash.
+- The contract checks composition, risk labels, exact input spending, signed minimum outputs, and nonzero final balances. It does not enforce NAV-based allocation weights, minimum liquidity, or oracle-based fair value. The owner must review trade quantities and minimum outputs; a dust allocation satisfies the nonzero-balance check.
+- Only standard, reviewed ERC20 assets are supported. Rebasing, malicious, fee-charging, ERC-7674 temporary-allowance, or otherwise unusual token behavior requires a separate compatibility assessment. Settlement deposits must arrive in full.
+- Adapter registration is a security-sensitive administration operation. Adapters must constrain router targets, selectors, pool keys/hooks, approval spenders, and output recipients, and must not delegatecall untrusted contracts. Passing the vault's balance checks does not prove an adapter or quote is economically safe.
+- Registry ownership should be a reviewed multisig in production. Disabling an existing asset prevents keeping it in a new plan but still allows its sale during replacement. A global execution pause blocks trades while preserving owner withdrawals.
+- Vault ownership is immutable. Wallet recovery, smart-account batching, fee collection, relayed EIP-712 authorizations, pooled shares, and share-token issuance are outside this version. Transaction authorization uses the owner's normal signed transaction, and the vault nonce rejects stale plans.
+- A website access restriction does not restrict direct contract calls. Issuer token rules and pool restrictions apply independently.
+
+## Development
+
+Requires Node.js 24 and npm. Dependencies and compiler are locked. The compiler uses the Cancun EVM target and optimizer with 200 runs; it rejects compiler diagnostics and oversize bytecode.
+
+```sh
+npm ci --ignore-scripts
+npm run check
+npm audit --audit-level=moderate
+```
+
+Tests run on an isolated local Anvil instance with Base's chain ID (8453). This is a local EVM simulation, **not a Base mainnet fork** and not a live liquidity test. Test adapters and mintable test tokens are confined to `test/mocks/`. A deterministic randomized lifecycle checks balances, basket membership, nonce advancement, and cleared allowances through 32 replacements.
+
+CI runs compilation, tests, and dependency auditing on Linux and Windows. Production deployment requires real DEX adapter implementations, verified token/contract addresses, pinned-block Base fork tests, invariant and fuzz campaigns, independent security review, and operational deployment procedures.
