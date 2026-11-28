@@ -2,7 +2,7 @@
 
 Individually owned, non-upgradeable portfolio vaults for Base. Each configured basket contains exactly five distinct assets: three crypto tokens and two tokenized stocks. USDC is settlement cash outside the basket.
 
-**Status:** initial contract implementation with local EVM tests. Not audited or deployed. Live Aerodrome, Uniswap v4, and aggregator adapters are not implemented in this package. No mainnet trading readiness is claimed.
+**Status:** contract foundation and constrained Aerodrome/Uniswap v4 adapters, with local EVM and pinned Base fork tests. Not audited or deployed. Quote discovery and best-execution aggregation are not implemented. No mainnet trading readiness is claimed.
 
 ## Contracts
 
@@ -10,6 +10,7 @@ Individually owned, non-upgradeable portfolio vaults for Base. Each configured b
 - `ZynethPortfolioVault`: one immutable owner; owner-submitted purchase and rebalance plans; measured input/output balance checks; expiring plans with expected nonces; direct in-kind withdrawals.
 - `ZynethVaultFactory`: deploys independent vaults and indexes them by owner. It cannot execute trades or withdraw for a user.
 - `IZynethSwapAdapter`: boundary for separately reviewed DEX adapters. The production contracts do not forward arbitrary router calldata directly.
+- `AerodromeV2Adapter`, `AerodromeSlipstreamAdapter`, `UniswapV4Adapter`: exact-input swaps over approved pool routes, with immutable protocol targets and temporary approvals. See [DEX integration](docs/DEX_INTEGRATION.md) for supported routes, ABI encodings, deployment pins, and native B20 testing.
 
 ## Styles
 
@@ -52,6 +53,6 @@ npm run check
 npm audit --audit-level=moderate
 ```
 
-Tests run on an isolated local Anvil instance with Base's chain ID (8453). This is a local EVM simulation, **not a Base mainnet fork** and not a live liquidity test. Test adapters and mintable test tokens are confined to `test/mocks/`. A deterministic randomized lifecycle checks balances, basket membership, nonce advancement, and cleared allowances through 32 replacements.
+The default tests run on an isolated local Anvil instance with Base's chain ID (8453). Test adapters and mintable test tokens are confined to `test/mocks/`. A deterministic randomized lifecycle checks balances, basket membership, nonce advancement, and cleared allowances through 32 replacements. The additional `test:fork` suite runs against pinned Base Mainnet state using Base Anvil's native B20 implementation; setup is documented in [DEX integration](docs/DEX_INTEGRATION.md).
 
-CI runs compilation, tests, and dependency auditing on Linux and Windows. Production deployment requires real DEX adapter implementations, verified token/contract addresses, pinned-block Base fork tests, invariant and fuzz campaigns, independent security review, and operational deployment procedures.
+CI runs compilation, unit tests, and dependency auditing on Linux and Windows, plus Base fork integration checks on Linux. Production deployment still requires a reviewed live asset/pool configuration, quote/simulation backend, broader invariant and fuzz campaigns, independent security review, and operational deployment procedures.

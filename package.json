@@ -9,6 +9,9 @@
   "scripts": {
     "compile": "node scripts/compile.mjs",
     "test": "node --test --test-concurrency=1 test/*.test.mjs",
+    "test:fork": "node --test --test-concurrency=1 test/fork/*.test.mjs",
+    "setup:base-anvil": "node scripts/install-base-anvil.mjs",
+    "verify:base": "node scripts/verify-base.mjs",
     "check": "npm run compile && npm test"
   },
   "devDependencies": {

@@ -1,0 +1,21 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import {createHash} from "node:crypto";
+import {execFileSync} from "node:child_process";
+import {fileURLToPath} from "node:url";
+
+const root=fileURLToPath(new URL("../",import.meta.url));
+const config=JSON.parse(await fs.readFile(path.join(root,"config/base-anvil.json"),"utf8"));
+const artifact=config.artifacts[`${process.platform}-${process.arch}`];
+if(!artifact)throw Error("No pinned Base Anvil artifact configured for this platform; see docs/DEX_INTEGRATION.md.");
+const directory=path.join(root,"cache/base-anvil");
+await fs.mkdir(directory,{recursive:true});
+const archive=path.join(directory,path.basename(new URL(artifact.url).pathname));
+const response=await fetch(artifact.url,{signal:AbortSignal.timeout(180000)});
+if(!response.ok)throw Error(`Base Anvil download failed (${response.status})`);
+const bytes=Buffer.from(await response.arrayBuffer());
+if(createHash("sha256").update(bytes).digest("hex")!==artifact.sha256)throw Error("Base Anvil release SHA256 mismatch");
+await fs.writeFile(archive,bytes);
+execFileSync("tar",[archive.endsWith(".zip")?"-xf":"-xzf",archive,"-C",directory],{windowsHide:true,stdio:"inherit"});
+const binary=path.join(directory,process.platform==="win32"?"anvil.exe":"anvil");
+console.log(binary);

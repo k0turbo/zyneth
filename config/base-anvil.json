@@ -1,0 +1,15 @@
+{
+  "release": "v1.5.1",
+  "baseCommit": "990694fce8f1358b71cf0854e871f74e2a3e2cb9",
+  "upgrade": "denim",
+  "artifacts": {
+    "win32-x64": {
+      "url": "https://github.com/base/base-anvil/releases/download/v1.5.1/foundry_v1.5.1_win32_amd64.zip",
+      "sha256": "460a7facb162dc834e91d18c885abd4471b447664f5e3f06a021c67b24bcf755"
+    },
+    "linux-x64": {
+      "url": "https://github.com/base/base-anvil/releases/download/v1.5.1/foundry_v1.5.1_linux_amd64.tar.gz",
+      "sha256": "9fc087a687e48ec626bcac9d86e67737f7cf095d11bd2033227fe4ccbdcb14ff"
+    }
+  }
+}
