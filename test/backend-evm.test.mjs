@@ -1,0 +1,68 @@
+import {test,before,after} from "node:test";
+import assert from "node:assert/strict";
+import {JsonRpcProvider,ContractFactory,Contract,keccak256} from "ethers";
+import {compile} from "../scripts/compile.mjs";
+import {startAnvil} from "./helpers/anvil.mjs";
+import {configSchema} from "../backend/schema.mjs";
+import {BaseRpcChain} from "../backend/chain.mjs";
+import {ExecutionPlanner} from "../backend/planner.mjs";
+import {buildCatalog} from "../backend/routes.mjs";
+import {buildServer} from "../backend/server.mjs";
+
+let compiled,anvil;
+const weth="0x4200000000000000000000000000000000000006";
+const oracle="0x420000000000000000000000000000000000000F";
+before(async()=>{compiled=compile({includeTests:true});anvil=await startAnvil();});
+after(()=>anvil?.stop());
+function artifact(name){for(const group of Object.values(compiled))if(group[name])return group[name];throw Error(name);}
+async function deploy(name,signer,args=[]){const a=artifact(name),c=await new ContractFactory(a.abi,a.evm.bytecode.object,signer).deploy(...args);await c.waitForDeployment();return c;}
+async function tx(p){return(await p).wait();}
+
+test("private HTTP preparation, real approval, full vault simulation and owner execution agree on an isolated EVM",async t=>{
+  const provider=new JsonRpcProvider(anvil.url,undefined,{cacheTimeout:-1,batchMaxCount:1});provider.pollingInterval=10;t.after(()=>provider.destroy());
+  const admin=await provider.getSigner(0),owner=await provider.getSigner(1);
+  const cash=await deploy("MockERC20",admin,["USDC"]);
+  // Only this isolated mock-chain fixture installs test code at protocol predeploy addresses.
+  const wethTemplate=await deploy("MockERC20",admin,["WETH"]);
+  await provider.send("anvil_setCode",[weth,await provider.getCode(wethTemplate.target)]);
+  const gasOracle=await deploy("MockGasPriceOracle",admin);
+  await provider.send("anvil_setCode",[oracle,await provider.getCode(gasOracle.target)]);
+  const constituents=[new Contract(weth,artifact("MockERC20").abi,admin)];
+  for(let i=1;i<5;i++)constituents.push(await deploy("MockERC20",admin,[`ASSET${i}`]));
+  const registry=await deploy("ZynethAssetRegistry",admin,[admin.address,cash.target]);
+  for(let i=0;i<5;i++)await tx(registry.registerAsset(constituents[i].target,i<3?0:1,0));
+  const factory=await deploy("ZynethVaultFactory",admin,[registry.target]);
+  await tx(factory.connect(owner).createVault(constituents.map(a=>a.target),0));
+  const vaultAddress=await factory.vaultAt(owner.address,0),vault=new Contract(vaultAddress,artifact("ZynethPortfolioVault").abi,owner);
+  const poolFactory=await deploy("MockDexFactory",admin),permit2=await deploy("MockPermit2",admin);
+  const router=await deploy("MockDexRouter",admin,[poolFactory.target,permit2.target]);
+  const adapter=await deploy("AerodromeV2Adapter",admin,[admin.address,router.target,poolFactory.target]);
+  await tx(registry.setAdapterEnabled(adapter.target,true));
+  for(const token of constituents){
+    await tx(poolFactory.setPool(cash.target,token.target,0,true));await tx(adapter.setPoolAllowed(cash.target,token.target,false,true));
+    await tx(token.mint(router.target,10n**22n));
+  }
+  await tx(cash.mint(router.target,10n**22n));await tx(cash.mint(owner.address,1000n));
+  const deployment=async c=>({address:c.target,codeHash:keccak256(await provider.getCode(c.target))});
+  const config=configSchema.parse({chainId:8453,registry:await deployment(registry),factory:await deployment(factory),usdc:cash.target,
+    assets:[{id:"USDC",address:cash.target},...constituents.map((a,i)=>({id:`asset${i}`,address:a.target}))],
+    adapters:[{id:"classic",kind:"classic",deployment:await deployment(adapter),router:await deployment(router),factory:await deployment(poolFactory)}],
+    routes:[...constituents.map((a,i)=>({id:`buy${i}`,adapterId:"classic",tokens:["USDC",`asset${i}`],stable:[false]})),
+      {id:"gas",adapterId:"classic",tokens:["asset0","USDC"],stable:[false]}],gasRouteId:"gas"});
+  const planner=new ExecutionPlanner(config,new BaseRpcChain(provider,config,buildCatalog(config)));
+  const serviceToken="isolated-test-service-credential-32-plus";
+  const app=buildServer({planner,serviceToken});t.after(()=>app.close());
+  const body={owner:owner.address,vault:vaultAddress,style:"safe",budgetUsdc:"1000",allocations:constituents.map((a,i)=>({assetId:`asset${i}`,weightBps:2000}))};
+  const prepare=async()=>{const response=await app.inject({method:"POST",url:"/v1/baskets/prepare",headers:{authorization:`Bearer ${serviceToken}`},payload:body});assert.equal(response.statusCode,200,response.body);return response.json();};
+  const approval=await prepare();assert.equal(approval.status,"approval_required");assert.equal(await vault.nonce(),0n);
+  await tx(owner.sendTransaction(approval.approval));assert.equal(await cash.allowance(owner.address,vaultAddress),1000n);
+  const plan=await prepare();assert.equal(plan.status,"ready");assert.equal(plan.orders.length,5);assert.equal(await vault.nonce(),0n,"simulation must not mutate state");
+  assert.equal(await cash.balanceOf(owner.address),1000n);assert.ok(BigInt(plan.fees.l1DataFeeUpperBoundWei)>0n);assert.ok(BigInt(plan.fees.operatorFeeWei)>0n);
+  const {gas,...call}=plan.transaction;await tx(owner.sendTransaction({...call,gasLimit:gas}));
+  assert.equal(await vault.nonce(),1n);assert.equal(await cash.balanceOf(owner.address),0n);
+  for(const constituent of constituents)assert.equal(await constituent.balanceOf(vaultAddress),100n);
+  assert.equal(await cash.allowance(vaultAddress,adapter.target),0n);assert.equal(await cash.allowance(adapter.target,router.target),0n);
+  await tx(vault.close());
+  const closed=await app.inject({method:"POST",url:"/v1/baskets/prepare",headers:{authorization:`Bearer ${serviceToken}`},payload:body});
+  assert.equal(closed.statusCode,409);assert.equal(closed.json().error.code,"VAULT_CLOSED");
+});

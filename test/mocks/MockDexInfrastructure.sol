@@ -74,6 +74,13 @@ contract MockDexRouter {
         callback = reentry;
     }
 
+    function getAmountsOut(uint256 amountIn, IAerodromeV2Router.Route[] calldata routes) external view returns (uint256[] memory amounts) {
+        if (mode == Mode.RevertSwap) revert RouterFailure();
+        amounts = new uint256[](routes.length + 1);
+        amounts[0] = amountIn;
+        amounts[routes.length] = outputAmount;
+    }
+
     function swapExactTokensForTokens(uint256 amountIn, uint256, IAerodromeV2Router.Route[] calldata routes, address to, uint256 deadline)
         external returns (uint256[] memory amounts)
     {

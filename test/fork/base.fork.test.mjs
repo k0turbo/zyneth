@@ -1,9 +1,13 @@
 import {test,before,after} from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import {JsonRpcProvider,Contract,ContractFactory,AbiCoder,keccak256,ZeroAddress,parseEther} from "ethers";
+import {JsonRpcProvider,Contract,ContractFactory,AbiCoder,keccak256,ZeroAddress,parseEther,Wallet} from "ethers";
 import {compile} from "../../scripts/compile.mjs";
 import {startAnvil} from "../helpers/anvil.mjs";
+import {configSchema} from "../../backend/schema.mjs";
+import {BaseRpcChain} from "../../backend/chain.mjs";
+import {buildCatalog} from "../../backend/routes.mjs";
+import {ExecutionPlanner} from "../../backend/planner.mjs";
 
 const config=JSON.parse(fs.readFileSync(new URL("../../config/base-mainnet.json",import.meta.url),"utf8"));
 const rpc=process.env.BASE_RPC_URL;
@@ -113,4 +117,64 @@ test("native B20 NVDAc and AAPLc buy and sell through their deployed Aerodrome p
     assert.ok(await usdc.balanceOf(user.address)-cashBefore>=exitMinimum);
     assert.equal(await token.balanceOf(adapter.target),0n);assert.equal(await token.allowance(adapter.target,address("aerodromeV2Router")),0n);
   }
+});
+
+test("backend quotes all three protocols and prepares an executable five-asset vault with native stocks",{timeout:300000},async()=>{
+  // Public deterministic Anvil accounts may already have EIP-7702 delegations on the forked chain.
+  // A fresh local owner exercises EOA support without overwriting any forked account code.
+  const owner=Wallet.createRandom().connect(provider);
+  await tx(admin.sendTransaction({to:owner.address,value:parseEther("1")}));
+  console.info("Backend fork: fresh owner funded");
+  const classic=await deploy("AerodromeV2Adapter",[admin.address,address("aerodromeV2Router"),address("aerodromeV2Factory")]);
+  const slip=await deploy("AerodromeSlipstreamAdapter",[admin.address,address("slipstreamRouter"),address("slipstreamFactory")]);
+  const v4=await deploy("UniswapV4Adapter",[admin.address,address("uniswapRouter212"),address("permit2"),address("poolManager")]);
+  await tx(classic.setPoolAllowed(config.weth,config.usdc,false,true));await tx(slip.setPoolAllowed(config.weth,config.usdc,100,true));
+  const weth=new Contract(config.weth,[...erc20,"function deposit() payable"],owner),cash=new Contract(config.usdc,[...erc20,"function transfer(address,uint256) returns(bool)"],owner);
+  await tx(weth.deposit({value:parseEther("0.2")}));await tx(weth.approve(classic.target,parseEther("0.2")));
+  const expiry=BigInt((await provider.getBlock("latest")).timestamp)+3600n;
+  const funding=coder.encode(["uint256","tuple(address from,address to,bool stable,address factory)[]"],[expiry,[{from:config.weth,to:config.usdc,stable:false,factory:address("aerodromeV2Factory")}]]);
+  await tx(classic.connect(owner).swap(config.weth,config.usdc,parseEther("0.2"),1n,owner.address,funding,{gasLimit:2000000}));
+  console.info("Backend fork: USDC acquired through deployed DEX");
+  const testTokens=[await deploy("MockERC20",["FORK_CRYPTO_A"]),await deploy("MockERC20",["FORK_CRYPTO_B"])];
+  const manager=new Contract(address("poolManager"),[`function initialize(${poolType},uint160) returns(int24)`],admin);
+  const seeder=await deploy("V4LiquiditySeeder",[address("poolManager")]);
+  await tx(cash.transfer(seeder.target,100000000n));
+  const keys=[];
+  for(const token of testTokens){
+    const sorted=[config.usdc,token.target].sort((a,b)=>BigInt(a)<BigInt(b)?-1:1);
+    const key={currency0:sorted[0],currency1:sorted[1],fee:3000,tickSpacing:60,hooks:ZeroAddress};keys.push(key);
+    await tx(manager.initialize(key,2n**96n));await tx(token.mint(seeder.target,10n**12n));await tx(seeder.seed(key,1000000000n));await tx(v4.setPoolAllowed(key,true));
+  }
+  const constituents=[config.weth,...testTokens.map(t=>t.target),...config.referenceStocks.map(t=>t.address)];
+  for(const stock of config.referenceStocks)await tx(classic.setPoolAllowed(config.usdc,stock.address,false,true));
+  const registry=await deploy("ZynethAssetRegistry",[admin.address,config.usdc]);
+  for(let i=0;i<5;i++)await tx(registry.registerAsset(constituents[i],i<3?0:1,0));
+  for(const adapter of [classic,slip,v4])await tx(registry.setAdapterEnabled(adapter.target,true));
+  const factory=await deploy("ZynethVaultFactory",[registry.target]);await tx(factory.connect(owner).createVault(constituents,0));
+  const vault=await factory.vaultAt(owner.address,0);
+  console.info("Backend fork: pools seeded and vault created");
+  const dep=async c=>({address:c.target,codeHash:keccak256(await provider.getCode(c.target))});
+  const executionConfig=configSchema.parse({chainId:8453,usdc:config.usdc,registry:await dep(registry),factory:await dep(factory),
+    assets:[{id:"USDC",address:config.usdc},...constituents.map((a,i)=>({id:`asset${i}`,address:a}))],
+    adapters:[{id:"classic",kind:"classic",deployment:await dep(classic),router:config.contracts.aerodromeV2Router,factory:config.contracts.aerodromeV2Factory},
+      {id:"slip",kind:"slipstream",deployment:await dep(slip),router:config.contracts.slipstreamRouter,factory:config.contracts.slipstreamFactory,quoter:config.contracts.slipstreamQuoter},
+      {id:"v4",kind:"v4",deployment:await dep(v4),router:config.contracts.uniswapRouter212,poolManager:config.contracts.poolManager,permit2:config.contracts.permit2,quoter:config.contracts.uniswapV4Quoter}],
+    routes:[{id:"gas",adapterId:"classic",tokens:["asset0","USDC"],stable:[false]},
+      {id:"weth-classic",adapterId:"classic",tokens:["USDC","asset0"],stable:[false]},
+      {id:"weth-slip",adapterId:"slip",tokens:["USDC","asset0"],tickSpacing:[100]},
+      ...keys.map((poolKey,i)=>({id:`v4-${i}`,adapterId:"v4",tokens:["USDC",`asset${i+1}`],poolKey})),
+      ...[3,4].map(i=>({id:`stock-${i}`,adapterId:"classic",tokens:["USDC",`asset${i}`],stable:[false]}))],gasRouteId:"gas",
+    policy:{maxBlockLag:100}});
+  const catalog=buildCatalog(executionConfig),chain=new BaseRpcChain(provider,executionConfig,catalog),planner=new ExecutionPlanner(executionConfig,chain);
+  const snapshot=await chain.snapshot();
+  for(const id of ["weth-classic","weth-slip","v4-0","v4-1","stock-3","stock-4"])assert.ok(await chain.quote(catalog.routes.get(id),2000000n,snapshot,vault)>0n,id);
+  console.info("Backend fork: all protocol quotes passed");
+  const request={owner:owner.address,vault,style:"safe",budgetUsdc:"10000000",ttlSeconds:300,allocations:constituents.map((a,i)=>({assetId:`asset${i}`,weightBps:2000}))};
+  const approval=await planner.prepareBasket(request);assert.equal(approval.status,"approval_required");await tx(owner.sendTransaction(approval.approval));
+  console.info("Backend fork: exact approval confirmed");
+  const plan=await planner.prepareBasket(request);assert.equal(plan.status,"ready");assert.ok(BigInt(plan.fees.l1DataFeeUpperBoundWei)>0n);
+  console.info("Backend fork: complete plan simulated");
+  const {gas,...call}=plan.transaction;await tx(owner.sendTransaction({...call,gasLimit:gas}));
+  for(const constituent of constituents)assert.ok(await new Contract(constituent,erc20,provider).balanceOf(vault)>0n);
+  assert.equal(await new Contract(vault,["function nonce() view returns(uint256)"],provider).nonce(),1n);
 });

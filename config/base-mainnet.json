@@ -10,7 +10,9 @@
     "slipstreamFactory": { "address": "0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A", "codeHash": "0x7340cf80843bd721bcaefbfc050e38304cb4174c239e6e914e3056f27f39b11c" },
     "uniswapRouter212": { "address": "0xd6145b2D3F379919E8CdEda7B97e37c4b2Ca9c40", "codeHash": "0x816c75fe7f6ccf8fe8b14825091e8dff301fe7ffd4b962f89b2981a747facc08" },
     "poolManager": { "address": "0x498581ff718922c3f8e6a244956af099b2652b2b", "codeHash": "0x83b2af6e9f3158defc2811cbcb0db71ecf8b2ba2abea39c39e370ac5c6f43eb6" },
-    "permit2": { "address": "0x000000000022D473030F116dDEE9F6B43aC78BA3", "codeHash": "0xa67739abc3ede9dbdc0491636c67d6a14ac07fab9030c3f509b1eb7b11dff8ed" }
+    "permit2": { "address": "0x000000000022D473030F116dDEE9F6B43aC78BA3", "codeHash": "0xa67739abc3ede9dbdc0491636c67d6a14ac07fab9030c3f509b1eb7b11dff8ed" },
+    "slipstreamQuoter": { "address": "0x254cF9E1E6e233aa1AC962CB9B05b2cfeAaE15b0", "codeHash": "0xfb0ab713266d089d5b6ac48d50455c4fadc9cd49a1efcc83a091e7c2e48dad0e" },
+    "uniswapV4Quoter": { "address": "0xE1A6C5803e3c44368b171BD680c7D32dfc92CA47", "codeHash": "0x0db83a28f61d9261b79cefd2217ab6fa26fe355a066ff609c9f606edc4bcf4f5" }
   },
   "referencePools": {
     "aerodromeWethUsdc": "0xcDAC0d6c6C59727a65F871236188350531885C43",

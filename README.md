@@ -1,8 +1,12 @@
-# Zyneth contracts
+# Zyneth
 
 Individually owned, non-upgradeable portfolio vaults for Base. Each configured basket contains exactly five distinct assets: three crypto tokens and two tokenized stocks. USDC is settlement cash outside the basket.
 
-**Status:** contract foundation and constrained Aerodrome/Uniswap v4 adapters, with local EVM and pinned Base fork tests. Not audited or deployed. Quote discovery and best-execution aggregation are not implemented. No mainnet trading readiness is claimed.
+**Status:** contract foundation, constrained Aerodrome/Uniswap v4 adapters, and a private quote/simulation backend, with local EVM and pinned Base fork tests. Not audited or deployed. Route search is bounded to a curated catalog; global best execution is not claimed. Live AI integration and mainnet trading readiness remain future milestones.
+
+The [execution backend](docs/EXECUTION_BACKEND.md) prepares exact approval requests and owner-signed vault transactions after whole-plan simulation. The [AI architecture](docs/AI_ARCHITECTURE.md) describes the proposed GPT-6.2 Sol integration, grounded asset selection, and authorization boundaries. No live model calls or signing keys are present in this repository.
+
+See the [delivery roadmap](docs/ROADMAP.md) for implementation stages and launch gates.
 
 ## Contracts
 
@@ -55,4 +59,4 @@ npm audit --audit-level=moderate
 
 The default tests run on an isolated local Anvil instance with Base's chain ID (8453). Test adapters and mintable test tokens are confined to `test/mocks/`. A deterministic randomized lifecycle checks balances, basket membership, nonce advancement, and cleared allowances through 32 replacements. The additional `test:fork` suite runs against pinned Base Mainnet state using Base Anvil's native B20 implementation; setup is documented in [DEX integration](docs/DEX_INTEGRATION.md).
 
-CI runs compilation, unit tests, and dependency auditing on Linux and Windows, plus Base fork integration checks on Linux. Production deployment still requires a reviewed live asset/pool configuration, quote/simulation backend, broader invariant and fuzz campaigns, independent security review, and operational deployment procedures.
+CI runs compilation, unit tests, and dependency auditing on Linux and Windows, plus Base fork integration checks on Linux. Production deployment still requires reviewed live asset/pool configuration, economic protections, broader invariant and fuzz campaigns, independent security review, wallet/application integration, and operational deployment procedures.

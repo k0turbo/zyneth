@@ -12,15 +12,18 @@
     "test:fork": "node --test --test-concurrency=1 test/fork/*.test.mjs",
     "setup:base-anvil": "node scripts/install-base-anvil.mjs",
     "verify:base": "node scripts/verify-base.mjs",
+    "start:execution": "node backend/start.mjs",
     "check": "npm run compile && npm test"
   },
   "devDependencies": {
     "@foundry-rs/anvil": "1.7.1",
-    "ethers": "6.17.0",
     "solc": "0.8.39"
   },
   "dependencies": {
-    "@openzeppelin/contracts": "5.6.1"
+    "@openzeppelin/contracts": "5.6.1",
+    "ethers": "6.17.0",
+    "fastify": "5.12.8",
+    "zod": "4.6.7"
   },
   "overrides": {
     "tmp": "0.2.7"
