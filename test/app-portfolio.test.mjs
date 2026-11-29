@@ -256,3 +256,17 @@ test("user intent can change in the same conversation and prior agreement cannot
   assert.equal(store.db.prepare("SELECT session_id FROM app_conversations WHERE id=?").get(conversation.id).session_id,"wrun_1");
   assert.throws(()=>store.agreement(agreement.id,alice.profile.id,conversation.id),error=>error.code==="AGREEMENT_EXPIRED");
 });
+
+test("usage and pause reporting exposes observed counters, never fabricated credits or private continuation metadata",async t=>{
+  const {store,create}=await setup(t),{conversation}=await create();
+  const usage=projectEvent(store,conversation,event("usage.recorded",{kind:"model",usage:{inputTokens:900,outputTokens:60,cacheReadTokens:200,cacheWriteTokens:0,providerSecret:"private"}},0));
+  assert.equal(usage.type,"model_usage");assert.equal(usage.usage.costUsd,null);assert.equal(usage.billingCreditBalance,false);
+  assert.ok(!JSON.stringify(usage).includes("providerSecret"));
+  const pause=projectEvent(store,conversation,event("interaction.opened",{interactionId:"private-interaction",request:{kind:"budget",prompt:"private internal prompt",link:{url:"https://private.invalid"}}},1));
+  assert.equal(pause.type,"usage_limit");assert.equal(pause.state,"paused");
+  assert.ok(!JSON.stringify(pause).includes("private"));
+  assert.equal(projectEvent(store,conversation,event("turn.paused",{awaiting:[{interactionId:"private"}]},2)).type,"turn_paused");
+  assert.equal(projectEvent(store,conversation,event("turn.settled",{outcome:"failed",error:{message:"private-provider-key"}},3)).outcome,"failed");
+  assert.equal(projectEvent(store,conversation,event("turn.settled",{outcome:"cancelled"},4)).outcome,"cancelled");
+  assert.equal(projectEvent(store,conversation,event("usage.recorded",{kind:"model",usage:{inputTokens:-1}},5)),null);
+});

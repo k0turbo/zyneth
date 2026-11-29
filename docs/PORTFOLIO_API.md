@@ -108,7 +108,7 @@ Conversation input:
 
 The illustrative vault placeholder must be replaced with a real owned address, or null before creation. `50000000` is 50 USDC with six decimals. These are API encoding examples, not investment recommendations. Use integer strings. Style is `safe` or `volatile`; mode is `discuss`, `deposit` or `rebalance`. Slippage in context is an optional user ceiling; the agent's proposal supplies its explicit execution limit within the reviewed platform bounds.
 
-Normalized event types: `user_message`, `assistant_message`, `activity`, `proposal`, `purchase_prepared`, `turn_completed`. `purchase_prepared` only tells the client to request a server-validated review. It contains no calldata. Reasoning, arbitrary tool output, file attachments, raw auth and upstream session metadata are excluded. An expired historical proposal may still be displayed, but cannot authorize a new review.
+Normalized event types: `user_message`, `assistant_message`, `activity`, `proposal`, `purchase_prepared`, `model_usage`, `usage_limit`, `turn_paused`, `turn_completed`. Model usage contains provider-reported counters and nullable reported cost, not purchased credits or a remaining balance. `usage_limit` identifies a session-budget pause without exposing continuation metadata; no top-up or paid resumption is implied. `turn_completed` reports the actual completed/failed/cancelled outcome and must not be treated as automatic success. Deduplicate events by ID before aggregating observed usage. `purchase_prepared` only tells the client to request a validated review, with no calldata. Reasoning, arbitrary tool output, attachments, raw auth and upstream metadata are excluded. Historical proposals cannot authorize a new review.
 
 ## Delivery, capacity and receipts
 

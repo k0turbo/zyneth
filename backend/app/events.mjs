@@ -8,11 +8,20 @@ const outputSchema=z.object({id:hash,authorization:hash,researchId:hash,expiresA
   style:z.enum(["safe","volatile"]),mode:z.enum(["discuss","deposit","rebalance"]),budgetUsdc:z.string(),status:z.literal("proposal"),
   action:z.enum(["create_vault","deposit","rebalance"]),executionExplanation:z.string(),execution:z.unknown(),thesis:z.string(),allocations:z.array(z.unknown())});
 const tools=new Set(["get_investment_universe","get_portfolio","get_market_snapshot","propose_basket","prepare_purchase"]);
+const usageSchema=z.object({inputTokens:z.number().int().nonnegative(),outputTokens:z.number().int().nonnegative(),
+  cacheReadTokens:z.number().int().nonnegative(),cacheWriteTokens:z.number().int().nonnegative(),costUsd:z.number().nonnegative().optional()});
 
 /// Project durable SDK facts, never assistant JSON or reasoning, into the private application API.
 export function projectEvent(store,conversation,event){
   const data=event.data??{},position=event.meta?.position;
   const id=position?position.line+":"+position.index:null;
+  if(event.type==="usage.recorded"&&data.kind==="model"){
+    const parsed=usageSchema.safeParse(data.usage);if(!parsed.success)return null;
+    return {id,type:"model_usage",usage:{...parsed.data,costUsd:parsed.data.costUsd??null},source:"provider_reported",billingCreditBalance:false};
+  }
+  if(event.type==="interaction.opened"&&data.request?.kind==="budget")
+    return {id,type:"usage_limit",state:"paused",reason:"session_usage_guard",message:"AI usage limit reached; this conversation is paused."};
+  if(event.type==="turn.paused")return {id,type:"turn_paused",reason:"awaiting_interaction"};
   if(event.type==="call.requested"&&data.capability?.kind==="tool"&&tools.has(data.capability.name)&&typeof data.callId==="string"){
     store.rememberCall(conversation.id,data.callId,data.capability.name);
     return {id,type:"activity",callId:data.callId,tool:data.capability.name,status:"started"};
@@ -47,6 +56,6 @@ export function projectEvent(store,conversation,event){
     const text=(data.parts??[]).filter(part=>part.kind==="text"&&typeof part.text==="string").map(part=>part.text).join("\n");
     return text?{id,type:"user_message",deliveryId:data.deliveryId,text:text.slice(0,12000)}:null;
   }
-  if(event.type==="turn.settled")return {id,type:"turn_completed"};
+  if(event.type==="turn.settled")return {id,type:"turn_completed",outcome:["completed","failed","cancelled"].includes(data.outcome)?data.outcome:"unknown"};
   return null;
 }
