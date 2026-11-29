@@ -119,7 +119,7 @@ test("native B20 NVDAc and AAPLc buy and sell through their deployed Aerodrome p
   }
 });
 
-test("backend quotes all three protocols and prepares an executable five-asset vault with native stocks",{timeout:300000},async()=>{
+test("backend quotes, purchases and fully liquidates a mixed native-stock vault across the three protocols",{timeout:300000},async()=>{
   // Public deterministic Anvil accounts may already have EIP-7702 delegations on the forked chain.
   // A fresh local owner exercises EOA support without overwriting any forked account code.
   const owner=Wallet.createRandom().connect(provider);
@@ -163,7 +163,9 @@ test("backend quotes all three protocols and prepares an executable five-asset v
       {id:"weth-classic",adapterId:"classic",tokens:["USDC","asset0"],stable:[false]},
       {id:"weth-slip",adapterId:"slip",tokens:["USDC","asset0"],tickSpacing:[100]},
       ...keys.map((poolKey,i)=>({id:`v4-${i}`,adapterId:"v4",tokens:["USDC",`asset${i+1}`],poolKey})),
-      ...[3,4].map(i=>({id:`stock-${i}`,adapterId:"classic",tokens:["USDC",`asset${i}`],stable:[false]}))],gasRouteId:"gas",
+      ...keys.map((poolKey,i)=>({id:`v4-sell-${i}`,adapterId:"v4",tokens:[`asset${i+1}`,"USDC"],poolKey})),
+      ...[3,4].map(i=>({id:`stock-${i}`,adapterId:"classic",tokens:["USDC",`asset${i}`],stable:[false]})),
+      ...[3,4].map(i=>({id:`stock-sell-${i}`,adapterId:"classic",tokens:[`asset${i}`,"USDC"],stable:[false]}))],gasRouteId:"gas",
     policy:{maxBlockLag:100}});
   const catalog=buildCatalog(executionConfig),chain=new BaseRpcChain(provider,executionConfig,catalog),planner=new ExecutionPlanner(executionConfig,chain);
   const snapshot=await chain.snapshot();
@@ -179,4 +181,14 @@ test("backend quotes all three protocols and prepares an executable five-asset v
   assert.equal(await cash.balanceOf(admin.address)-treasuryBefore,50000n);
   for(const constituent of constituents)assert.ok(await new Contract(constituent,erc20,provider).balanceOf(vault)>0n);
   assert.equal(await new Contract(vault,["function nonce() view returns(uint256)"],provider).nonce(),1n);
+  const orders=[];
+  for(let i=0;i<constituents.length;i++)orders.push({tokenIn:`asset${i}`,tokenOut:"USDC",amountIn:(await new Contract(constituents[i],erc20,provider).balanceOf(vault)).toString(),minAmountOut:"1"});
+  const exit=await planner.prepareLiquidation({owner:owner.address,vault,style:"safe",orders,ttlSeconds:300});
+  assert.equal(exit.action,"liquidate");assert.equal(exit.liquidation.recipient,owner.address);assert.equal(exit.liquidation.closesVault,true);
+  const ownerBefore=await cash.balanceOf(owner.address),feesBefore=await cash.balanceOf(admin.address);
+  const {gas:exitGas,...exitCall}=exit.transaction;await tx(owner.sendTransaction({...exitCall,gasLimit:exitGas}));
+  assert.ok(await cash.balanceOf(owner.address)>ownerBefore);assert.ok(await cash.balanceOf(admin.address)>feesBefore);
+  assert.equal(await cash.balanceOf(vault),0n);
+  for(const constituent of constituents)assert.equal(await new Contract(constituent,erc20,provider).balanceOf(vault),0n);
+  assert.equal(await new Contract(vault,["function closed() view returns(bool)"],provider).closed(),true);
 });

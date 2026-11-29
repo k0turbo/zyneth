@@ -1,5 +1,5 @@
 import {keccak256} from "ethers";
-import {configSchema, planRequestSchema, basketRequestSchema, basketProposalSchema, splitBudget} from "./schema.mjs";
+import {configSchema, planRequestSchema, basketRequestSchema, basketProposalSchema, liquidationRequestSchema, splitBudget} from "./schema.mjs";
 import {ExecutionError, requireExecution} from "./errors.mjs";
 import {buildCatalog, encodeRoute, sameAddress, tokenInterface, vaultInterface, coder} from "./routes.mjs";
 import {tradingFee,netUsdc,tradingFeePolicy} from "./trading-fees.mjs";
@@ -25,6 +25,14 @@ export class ExecutionPlanner {
       orders: spending.map(value => ({tokenIn: this.catalog.cash.id, tokenOut: value.assetId, amountIn: value.amount}))});
   }
 
+  async prepareLiquidation(raw){
+    const request=liquidationRequestSchema.parse(raw),context=await this.chain.snapshot();
+    const tokens=[...(await this.chain.read(request.vault,vaultInterface,"tokens",[],context))[0]];
+    const targetAssets=tokens.map(token=>this.catalog.byAddress.get(token.toLowerCase())?.id);
+    requireExecution(targetAssets.every(Boolean),"UNKNOWN_ASSET","Every holding needs a reviewed execution catalog entry");
+    return this.prepare({...request,action:"liquidate",targetAssets,depositUsdc:"0"});
+  }
+
   async prepare(raw) {
     const intent = planRequestSchema.parse(raw), {config, catalog, chain} = this;
     requireExecution(intent.slippageBps <= config.policy.maxSlippageBps, "SLIPPAGE_POLICY", "Requested slippage exceeds configured policy");
@@ -41,10 +49,15 @@ export class ExecutionPlanner {
       requireExecution(input && output && input !== output && allowedInputs.has(input.address.toLowerCase()) && allowedOutputs.has(output.address.toLowerCase()), "INVALID_ORDER", "Order does not match this vault and target basket");
       requireExecution(sameAddress(input.address, config.usdc) || sameAddress(output.address, config.usdc), "INVALID_ORDER", "Orders must buy from USDC or sell into USDC");
       const amount=BigInt(order.amountIn),buy=sameAddress(input.address,config.usdc),fee=buy?tradingFee(amount,buyGross):0n;
+      if(intent.action==="liquidate")requireExecution(!buy&&state.currentTokens.some(token=>sameAddress(token,input.address)),"INVALID_ORDER","Liquidation permits only sales of existing constituents into USDC");
       if(buy)buyGross+=amount;
       requireExecution(amount>fee,"INVALID_ORDER","A buy must leave positive USDC after its trading fee");
       return {...order,input,output,amount,buy,buyFee:fee,swapAmount:amount-fee};
     });
+    if(intent.action==="liquidate")for(const token of state.currentTokens){
+      const total=orders.filter(order=>sameAddress(order.input.address,token)).reduce((sum,order)=>sum+order.amount,0n);
+      requireExecution(total===(state.balances.get(token.toLowerCase())??0n),"INCOMPLETE_LIQUIDATION","The agreed orders must sell every configured holding in full");
+    }
     if (state.approvalRequired) {
       return {status: "approval_required", chainId: 8453, owner: intent.owner, vault: intent.vault, depositUsdc: intent.depositUsdc,
         tradingFees:{policy:tradingFeePolicy(config),buyFeeUsdc:tradingFee(buyGross).toString()},
@@ -71,8 +84,8 @@ export class ExecutionPlanner {
       options.push(quoted);
     }
     const gasReferenceInput = 10n ** 15n;
-    const gasReferenceOutput = await chain.quote(catalog.gasRoute, gasReferenceInput, context, intent.vault);
-    requireExecution(gasReferenceOutput > 0n, "FEE_REFERENCE_UNAVAILABLE", "Gas conversion quote is unavailable", 503);
+    const gasReferenceOutput = orders.length?await chain.quote(catalog.gasRoute, gasReferenceInput, context, intent.vault):null;
+    requireExecution(gasReferenceOutput===null||gasReferenceOutput > 0n, "FEE_REFERENCE_UNAVAILABLE", "Gas conversion quote is unavailable", 503);
     let selected = options.map(candidates => candidates[0]), best = null, simulationCount = 0;
     const evaluate = async choices => {
       if (simulationCount >= config.policy.maxSimulations) return null;
@@ -94,9 +107,10 @@ export class ExecutionPlanner {
         return {adapter: quote.route.adapter.deployment.address, tokenIn: order.input.address, tokenOut: order.output.address,
           amountIn: order.amount, minAmountOut: minimum, data: encodeRoute(quote.route, deadline)};
       });
-      const data = vaultInterface.encodeFunctionData("execute", [targets, styleNumber(intent.style), BigInt(intent.depositUsdc), trades, state.nonce, deadline]);
+      const data = intent.action==="liquidate"?vaultInterface.encodeFunctionData("liquidate",[trades,state.nonce,deadline])
+        :vaultInterface.encodeFunctionData("execute", [targets, styleNumber(intent.style), BigInt(intent.depositUsdc), trades, state.nonce, deadline]);
       const fees = await chain.simulate(intent, data, context);
-      const feeUsdc = (fees.totalFee * gasReferenceOutput + gasReferenceInput - 1n) / gasReferenceInput;
+      const feeUsdc = gasReferenceOutput===null?0n:(fees.totalFee * gasReferenceOutput + gasReferenceInput - 1n) / gasReferenceInput;
       // This is a quote-relative execution score, not NAV or an investment return forecast.
       const referenceValue = choices.reduce((sum, quote,i) => sum + (sameAddress(orders[i].output.address, config.usdc)
         ? outputs[i] : orders[i].swapAmount * quote.amountOut / options[i][0].amountOut), 0n);
@@ -125,9 +139,11 @@ export class ExecutionPlanner {
     const nativeBalance = await chain.assertFresh(context, deadline, intent, state.nonce, best.data);
     requireExecution(nativeBalance >= best.fees.totalFee, "INSUFFICIENT_GAS_BALANCE", "Wallet ETH balance is below the quoted fee ceiling");
     const id = keccak256(coder.encode(["uint256", "address", "address", "bytes32", "uint256", "bytes"], [8453, intent.owner, intent.vault, context.hash, deadline, best.data]));
-    return {status: "ready", id, chainId: 8453, owner: intent.owner, vault: intent.vault, style: intent.style,
+    return {status: "ready", id, action:intent.action, chainId: 8453, owner: intent.owner, vault: intent.vault, style: intent.style,
       block: {number: context.number, hash: context.hash}, expiresAt: Number(deadline), expectedVaultNonce: valueString(state.nonce),
       depositUsdc: intent.depositUsdc, targetAssets: intent.targetAssets,
+      ...(intent.action==="liquidate"?{liquidation:{recipient:intent.owner,closesVault:true,
+        minimumUsdcReturned:((state.balances.get(config.usdc.toLowerCase())??0n)+best.minimums.reduce((sum,value)=>sum+value,0n)).toString()}}:{}),
       orders: orders.map((order,i) => ({tokenIn: order.tokenIn, tokenOut: order.tokenOut, amountIn: order.amountIn,
         swapAmountIn:valueString(order.swapAmount),grossQuotedAmountOut:valueString(best.choices[i].amountOut),
         tradingFeeUsdc:valueString(order.buy?order.buyFee:best.sellFees[i]),
@@ -138,9 +154,9 @@ export class ExecutionPlanner {
       transaction: {chainId: "0x2105", from: intent.owner, to: intent.vault, data: best.data, value: "0x0", gas: `0x${best.fees.gasLimit.toString(16)}`,
         maxFeePerGas: `0x${context.maxFeePerGas.toString(16)}`, maxPriorityFeePerGas: `0x${context.maxPriorityFeePerGas.toString(16)}`},
       fees: {gasEstimate: valueString(best.fees.estimate), gasLimit: valueString(best.fees.gasLimit), l1DataFeeUpperBoundWei: valueString(best.fees.l1Fee),
-        operatorFeeWei: valueString(best.fees.operatorFee), feeCeilingAtQuoteBlockWei: valueString(best.fees.totalFee), referenceFeeUsdc: valueString(best.feeUsdc)},
+        operatorFeeWei: valueString(best.fees.operatorFee), feeCeilingAtQuoteBlockWei: valueString(best.fees.totalFee), referenceFeeUsdc: gasReferenceOutput===null?null:valueString(best.feeUsdc)},
       routeSearch: {method: "bounded_coordinate_search", simulations: simulationCount, simulationLimit: config.policy.maxSimulations, budgetExhausted: simulationCount >= config.policy.maxSimulations,
-        feeConversion: "WETH_USDC_DEX_QUOTE", scoreBasis: "quote_relative_usdc", globallyOptimal: false},
+        feeConversion: gasReferenceOutput===null?"not_quoted":"WETH_USDC_DEX_QUOTE", scoreBasis: gasReferenceOutput===null?"not_applicable":"quote_relative_usdc", globallyOptimal: false},
       nextAction: "Review this exact call and current wallet fees before signing. Refresh after expiry or any vault change."};
   }
 }

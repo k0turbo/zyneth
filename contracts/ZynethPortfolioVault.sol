@@ -54,6 +54,7 @@ contract ZynethPortfolioVault is ReentrancyGuard {
     event Executed(uint256 indexed nonce, ZynethAssetRegistry.InvestmentStyle style, address[5] tokens, uint256 depositAmount);
     event SwapExecuted(address indexed adapter, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut);
     event TradeFeePaid(address indexed recipient, bool indexed buy, uint256 grossUsdc, uint256 feeUsdc);
+    event Liquidated(uint256 indexed nonce, address indexed recipient, uint256 usdcReturned);
     event Closed();
     event Withdrawn(address indexed token, uint256 amount);
 
@@ -133,6 +134,35 @@ contract ZynethPortfolioVault is ReentrancyGuard {
         }
         invested = true;
         emit Executed(executedNonce, nextStyle, nextTokens, depositAmount);
+    }
+
+    /// @notice Sell every configured holding, return all net USDC to the owner, and close.
+    /// @dev Only USDC sales are allowed. Existing cash is returned without an additional fee.
+    /// Any unsold holding or failed sale/transfer reverts everything, including all trading fees.
+    function liquidate(Trade[] calldata trades, uint256 expectedNonce, uint256 deadline) external onlyOwner nonReentrant {
+        if (closed) revert VaultClosed();
+        if (registry.executionPaused()) revert ExecutionPaused();
+        if (expectedNonce != nonce) revert InvalidNonce();
+        if (block.timestamp > deadline) revert Expired();
+        if (trades.length > MAX_TRADES) revert InvalidTrade();
+        uint256 executedNonce = nonce++;
+        uint256[2] memory grossVolumes;
+        for (uint256 i; i < trades.length; ++i) {
+            Trade calldata trade = trades[i];
+            if (!_contains(_tokens, trade.tokenIn) || trade.tokenOut != address(usdc)) revert InvalidTrade();
+            _swap(trade, grossVolumes);
+        }
+        for (uint256 i; i < 5; ++i) {
+            if (IERC20(_tokens[i]).balanceOf(address(this)) != 0) revert UnsoldConstituent(_tokens[i]);
+        }
+        _close();
+        uint256 cash = usdc.balanceOf(address(this));
+        if (cash != 0) {
+            uint256 ownerBefore = usdc.balanceOf(owner);
+            usdc.safeTransfer(owner, cash);
+            if (usdc.balanceOf(address(this)) != 0 || usdc.balanceOf(owner) - ownerBefore != cash) revert UnexpectedInputAmount();
+        }
+        emit Liquidated(executedNonce, owner, cash);
     }
 
     /// @notice Withdraw any ERC20 to the owner, without swaps or registry checks.

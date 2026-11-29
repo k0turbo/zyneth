@@ -10,6 +10,8 @@ export const vaultInterface = new Interface([
   "function closed() view returns(bool)", "function tokens() view returns(address[5])",
   "function feeRecipient() view returns(address)", "function TRADE_FEE_BPS() view returns(uint256)",
   "function execute(address[5],uint8,uint256,tuple(address adapter,address tokenIn,address tokenOut,uint256 amountIn,uint256 minAmountOut,bytes data)[],uint256,uint256)",
+  "function liquidate(tuple(address adapter,address tokenIn,address tokenOut,uint256 amountIn,uint256 minAmountOut,bytes data)[],uint256,uint256)",
+  "event Liquidated(uint256 indexed nonce,address indexed recipient,uint256 usdcReturned)",
 ]);
 export const tokenInterface = new Interface([
   "function balanceOf(address) view returns(uint256)", "function allowance(address,address) view returns(uint256)", "function approve(address,uint256) returns(bool)",

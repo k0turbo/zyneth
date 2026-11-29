@@ -50,9 +50,11 @@ const requestBase = {
 };
 
 export const planRequestSchema = z.object({
+  action:z.enum(["execute","liquidate"]).default("execute"),
   ...requestBase, targetAssets: z.array(id).length(5), depositUsdc: amount,
-  orders: z.array(z.object({tokenIn: id, tokenOut: id, amountIn: positiveAmount,minAmountOut:positiveAmount.optional()}).strict()).min(1).max(20),
-}).strict();
+  orders: z.array(z.object({tokenIn: id, tokenOut: id, amountIn: positiveAmount,minAmountOut:positiveAmount.optional()}).strict()).max(20),
+}).strict().refine(value=>value.action==="liquidate"?value.depositUsdc==="0":value.orders.length>0);
+export const liquidationRequestSchema=z.object({...requestBase,orders:planRequestSchema.shape.orders}).strict();
 
 /// This is also the boundary for an LLM-generated proposal. Funding/owner values come from the user.
 export const basketRequestSchema = z.object({

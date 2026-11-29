@@ -6,8 +6,8 @@ import {tradingFeeSchema} from "../trading-fees.mjs";
 
 const hash=z.string().regex(/^0x[0-9a-f]{64}$/);
 const outputSchema=z.object({id:hash,authorization:hash,researchId:hash,expiresAt:z.number().int().positive(),
-  style:z.enum(["safe","volatile"]),mode:z.enum(["discuss","deposit","rebalance"]),budgetUsdc:z.string(),status:z.literal("proposal"),
-  action:z.enum(["create_vault","deposit","rebalance"]),executionExplanation:z.string(),execution:z.unknown(),thesis:z.string(),allocations:z.array(z.unknown()),tradingFees:tradingFeeSchema});
+  style:z.enum(["safe","volatile"]),mode:z.enum(["discuss","deposit","rebalance","liquidate"]),budgetUsdc:z.string(),status:z.literal("proposal"),
+  action:z.enum(["create_vault","deposit","rebalance","liquidate"]),executionExplanation:z.string(),execution:z.unknown(),thesis:z.string(),allocations:z.array(z.unknown()),tradingFees:tradingFeeSchema});
 const tools=new Set(["get_investment_universe","get_portfolio","get_market_snapshot","propose_basket","prepare_purchase"]);
 const usageSchema=z.object({inputTokens:z.number().int().nonnegative(),outputTokens:z.number().int().nonnegative(),
   cacheReadTokens:z.number().int().nonnegative(),cacheWriteTokens:z.number().int().nonnegative(),costUsd:z.number().nonnegative().optional()});

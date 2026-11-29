@@ -12,6 +12,7 @@
     "test:fork": "node --test --test-concurrency=1 test/fork/*.test.mjs",
     "setup:base-anvil": "node scripts/install-base-anvil.mjs",
     "verify:base": "node scripts/verify-base.mjs",
+    "verify:deployment": "node scripts/check-deployment.mjs",
     "start:execution": "node backend/start.mjs",
     "start:app": "node backend/app/start.mjs",
     "test:app": "node --test --test-concurrency=1 test/app*.test.mjs",

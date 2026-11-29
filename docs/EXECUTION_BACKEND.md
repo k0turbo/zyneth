@@ -62,6 +62,8 @@ Placeholders deliberately require substitution from the deployment catalog. Weig
 
 The budget includes the [0.5% trading fee](TRADING_FEES.md). A 100-USDC deposit authorizes exactly 100 USDC, with 99.50 invested before DEX costs. `amountIn` is gross for buys; `minAmountOut` is after-fee USDC for sales. Quotes use actual net DEX inputs and downstream buys use net sale minimums. `tradingFees` discloses protocol fees separately from network `fees`. Both rebalance sides incur the fee.
 
+`POST /v1/liquidations/prepare` prepares a [full sale](LIQUIDATION.md) with explicit orders, zero deposit, full existing balances and net output floors. It returns all net USDC to the owner and closes the vault. It does not require a new eligible investment basket. `npm run verify:deployment` provides separate read-only [configuration verification](DEPLOYMENT_VERIFICATION.md); its result is not an audit or permission to launch.
+
 `POST /v1/plans/prepare` accepts the same `owner`, `vault`, `style`, optional `slippageBps` and `ttlSeconds`, plus `targetAssets` (five IDs), `depositUsdc` (can be `"0"`), and one to twenty `orders` of `{tokenIn,tokenOut,amountIn}`. Each order buys from USDC or sells into USDC. Input tokens must belong to the current or proposed basket, or be USDC; outputs must be proposed constituents or USDC. The caller specifies order quantities and sequence. Spendability is checked against existing balances plus deposit and **minimum** preceding proceeds. The contract simulation also enforces nonzero final positions and zero removed positions.
 
 ## Responses and execution

@@ -6,7 +6,7 @@ import {PortfolioService,internalGrant} from "../../backend/app/portfolio.mjs";
 import {fingerprint} from "../../backend/thesis/policy.mjs";
 import {vaultInterface} from "../../backend/routes.mjs";
 
-export async function verifyPortfolioApplication(t,{provider,thesis,cash,oldOwner,bootstrapAssets:assetIds}){
+export async function verifyPortfolioApplication(t,{provider,thesis,cash,registry,oldOwner,bootstrapAssets:assetIds}){
   const newOwner=await provider.getSigner(2),store=new AppStore(":memory:"),portfolio=new PortfolioService(thesis),history=new Map();
   const origin="http://127.0.0.1:3000";
   const identityVerifier={appId:"isolated-evm",appClientId:"root",verify:async token=>({
@@ -18,12 +18,14 @@ export async function verifyPortfolioApplication(t,{provider,thesis,cash,oldOwne
       if(!record){record={context:null,events:[]};history.set(conversation.id,record);}
       const contextHash=fingerprint(conversation.context);
       if(record.context!==contextHash){
-        const action=conversation.context.vault===null?"create_vault":conversation.context.mode==="rebalance"?"rebalance":"deposit";
+        const action=conversation.context.vault===null?"create_vault":["rebalance","liquidate"].includes(conversation.context.mode)?conversation.context.mode:"deposit";
+        const exitOrders=action==="liquidate"?(await thesis.portfolio(internalGrant(conversation.context))).positions.filter(row=>!row.settlementCash&&BigInt(row.amount)>0n)
+          .map(row=>({tokenIn:row.assetId,tokenOut:"USDC",amountIn:row.amount,minAmountOut:"99"})):null;
         const saved=await thesis.propose({action,thesis:"Synthetic user instruction for "+action,executionExplanation:"Explicit synthetic trades for user review",
-          execution:action==="create_vault"?null:{slippageBps:50,orders:action==="rebalance"?[
+          execution:action==="create_vault"?null:{slippageBps:50,orders:action==="liquidate"?exitOrders:action==="rebalance"?[
             {tokenIn:assetIds[0],tokenOut:"USDC",amountIn:"10",minAmountOut:"99"},{tokenIn:"USDC",tokenOut:assetIds[1],amountIn:"99",minAmountOut:"99"}
           ]:null},
-          allocations:assetIds.map((assetId,i)=>({assetId,weightBps:action==="rebalance"?[1000,3000,2000,2000,2000][i]:2000,rationale:"Synthetic fixture",evidenceIds:["e"+i]}))
+          allocations:action==="liquidate"?[]:assetIds.map((assetId,i)=>({assetId,weightBps:action==="rebalance"?[1000,3000,2000,2000,2000][i]:2000,rationale:"Synthetic fixture",evidenceIds:["e"+i]}))
         },internalGrant(conversation.context));
         const callId="call-"+record.events.length;
         record.events.push({type:"call.requested",data:{callId,capability:{kind:"tool",name:"propose_basket"}}},
@@ -107,7 +109,21 @@ export async function verifyPortfolioApplication(t,{provider,thesis,cash,oldOwne
   assert.equal(publicHoldings.statusCode,200);assert.ok(!publicHoldings.body.includes("budgetUsdc"));assert.ok(!publicHoldings.body.includes("agreement"));
   await success("PATCH","/api/me",{handle:account.profile.handle,displayName:"Private fixture",bio:"",theme:"mint",isPublic:false});
   assert.equal((await request("GET","/api/profiles/"+account.profile.handle+"/portfolio")).statusCode,404);
+
+  const liquidating=(await success("POST","/api/conversations/"+conversation.id+"/intent",{mode:"liquidate",style:"safe",budgetUsdc:"0"})).conversation;
+  await(await registry.setAssetEnabled(thesis.catalog.assets.get(assetIds[0]).address,false)).wait();
+  const originalResearch=thesis.research;thesis.research=async()=>{throw Error("Research deliberately unavailable for exit verification");};
+  const exit=await proposeAndAgree(liquidating),exitReview=await reviewFor(liquidating,exit.proposal,exit.agreement);
+  assert.equal(exitReview.kind,"liquidate");assert.equal(exitReview.payload.liquidation.recipient,newOwner.address);assert.equal(exitReview.payload.liquidation.closesVault,true);
+  assert.equal(exitReview.payload.depositUsdc,"0");assert.equal(exitReview.payload.orders.length,5);await validate(exitReview);
+  const closed=await submit(exitReview);assert.equal(closed.liquidation.usdcReturned,"499");
+  assert.equal(await cash.balanceOf(newOwner.address),499n);
+  thesis.research=originalResearch;
+  const exited=(await success("GET","/api/portfolio")).portfolio;assert.equal(exited.closed,true);assert.equal(exited.nonce,"3");
+  assert.ok(exited.positions.every(row=>row.amount==="0"));
+  assert.equal((await request("POST","/api/reviews/"+exitReview.id+"/refresh",{},account.cookie)).statusCode,409);
   await provider.send("evm_revert",[snapshot]);
+  assert.equal((await success("GET","/api/transactions/"+closed.hash)).status,"reorged");
   assert.equal((await success("GET","/api/transactions/"+creation.hash)).status,"reorged");
   assert.equal((await success("GET","/api/portfolio")).selectedVault,null);
 }

@@ -15,10 +15,10 @@ const address = z.string().transform((value, ctx) => {
 const amount = z.string().regex(/^(0|[1-9][0-9]{0,38})$/).refine(value => BigInt(value) < (1n << 128n));
 export const grantInputSchema = z.object({
   intentId: z.string().uuid(), chainId: z.literal(8453), owner: address, vault: address.nullable(),
-  style: z.enum(["safe", "volatile"]), mode: z.enum(["discuss", "deposit", "rebalance"]), budgetUsdc: amount,
+  style: z.enum(["safe", "volatile"]), mode: z.enum(["discuss", "deposit", "rebalance", "liquidate"]), budgetUsdc: amount,
   slippageBps: z.number().int().min(1).max(1000).optional(),
 }).strict().refine(value => (value.mode === "deposit" ? BigInt(value.budgetUsdc) > 0n : value.budgetUsdc === "0")
-  && (value.mode !== "rebalance" || value.vault !== null));
+  && (!["rebalance","liquidate"].includes(value.mode) || value.vault !== null));
 export const agreementSchema=z.object({id:z.string().uuid(),proposalId:z.string().regex(/^0x[0-9a-f]{64}$/),
   termsHash:z.string().regex(/^0x[0-9a-f]{64}$/),nonce:z.string().regex(/^(0|[1-9][0-9]*)$/).nullable(),expiresAt:z.number().int().positive()}).strict();
 export const grantSchema = z.object({
@@ -29,14 +29,15 @@ export const grantSchema = z.object({
 }).strict();
 const trade=z.object({tokenIn:id,tokenOut:id,amountIn:amount.refine(value=>BigInt(value)>0n)}).strict();
 export const proposalInputSchema = z.object({
-  action:z.enum(["create_vault","deposit","rebalance"]),
+  action:z.enum(["create_vault","deposit","rebalance","liquidate"]),
   thesis: z.string().trim().min(1).max(2000),
   executionExplanation:z.string().trim().min(1).max(2000),
   allocations: z.array(z.object({assetId:id, weightBps:z.number().int().min(1).max(9996),
-    rationale:z.string().trim().min(1).max(1000), evidenceIds:z.array(id).min(1).max(4)}).strict()).length(5),
-  execution:z.object({slippageBps:z.number().int().min(1).max(1000),orders:z.array(trade.extend({minAmountOut:amount.refine(value=>BigInt(value)>0n)})).min(1).max(20).nullable()}).strict().nullable(),
-}).strict().refine(value=>value.action==="create_vault"?value.execution===null:
-  value.execution!==null&&(value.action==="rebalance"?value.execution.orders!==null:value.execution.orders===null));
+    rationale:z.string().trim().min(1).max(1000), evidenceIds:z.array(id).min(1).max(4)}).strict()).max(5),
+  execution:z.object({slippageBps:z.number().int().min(1).max(1000),orders:z.array(trade.extend({minAmountOut:amount.refine(value=>BigInt(value)>0n)})).max(20).nullable()}).strict().nullable(),
+}).strict().refine(value=>value.action==="liquidate"?value.allocations.length===0&&value.execution!==null&&value.execution.orders!==null:
+  value.allocations.length===5&&(value.action==="create_vault"?value.execution===null:
+    value.execution!==null&&(value.action==="rebalance"?!!value.execution.orders?.length:value.execution.orders===null)));
 export const prepareInputSchema = z.object({proposalId:z.string().regex(/^0x[0-9a-f]{64}$/)}).strict();
 export const assetListSchema = z.union([z.object({assetIds:z.array(id).min(1).max(8)}).strict(),z.object({orders:z.array(trade).min(1).max(20)}).strict()]);
 export const fingerprint = value => `0x${createHash("sha256").update(JSON.stringify(value)).digest("hex")}`;

@@ -14,13 +14,15 @@ The agent calls `propose_basket` with these required fields:
 
 | Field | Meaning |
 | --- | --- |
-| `action` | `create_vault`, `deposit` or `rebalance` |
+| `action` | `create_vault`, `deposit`, `rebalance` or `liquidate` |
 | `thesis` | User's narrative as understood by the agent |
 | `executionExplanation` | Agent's explanation of the proposed action, changes, funding and risks |
-| `allocations` | Five agent-proposed asset IDs, integer basis-point weights, rationale and evidence IDs |
+| `allocations` | Five investment asset IDs, weights, rationale and evidence; empty for full liquidation |
 | `execution` | Null for creation; explicit slippage and orders field for a financial action |
 
 For a deposit, `execution.orders` is explicitly null. Deterministic integer arithmetic converts the user-agreed percentages and authorized USDC budget into input amounts. It does not choose the percentages.
+
+For [full liquidation](LIQUIDATION.md), the user authorizes mode `liquidate` with zero wallet funding. The agent supplies `allocations:[]` and exact full-balance sales with net USDC floors. The signed action returns all net USDC and existing cash to the owner wallet and permanently closes the vault; it is never inferred as a rebalance strategy. Exit proposal identity uses current holdings instead of fresh investment research.
 
 For a rebalance, `execution.orders` explicitly lists every `tokenIn`, `tokenOut`, `amountIn` and `minAmountOut`, all in token base units. The agent uses current holdings and exact-size approved-route quotes, describes its chosen method and obtains the user's agreement. The backend submits those ordered quantities rather than generating a sale/rebuild algorithm. Wallet deposit is zero; a further wallet-funded deposit is a separate user-authorized action. Removed constituents must be fully sold and all five target positions must end positive, as the existing vault requires.
 

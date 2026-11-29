@@ -43,5 +43,6 @@ export function buildServer({planner, serviceToken, maxConcurrent = 2, timeoutMs
   app.get("/healthz", async () => ({status: "ok"}));
   app.post("/v1/baskets/prepare", prepare("prepareBasket"));
   app.post("/v1/plans/prepare", prepare("prepare"));
+  app.post("/v1/liquidations/prepare", prepare("prepareLiquidation"));
   return app;
 }

@@ -16,6 +16,8 @@ Investment actions follow the [user agreement protocol](docs/USER_AGREEMENT.md):
 
 [Trading fees](docs/TRADING_FEES.md) are 0.5% in USDC on every buy and sell, including both rebalance sides. Buy fees are included in the authorized budget. [AI access](docs/AI_ALLOWANCE.md) includes 100 messages added daily at midnight UTC, with unused messages carrying forward across conversations and restarts.
 
+An explicitly requested [full sale](docs/LIQUIDATION.md) returns net USDC to the embedded owner wallet and permanently closes the vault. [Deployment verification](docs/DEPLOYMENT_VERIFICATION.md) checks configuration and routing without moving funds; it is not a release approval.
+
 ## Contracts
 
 - `ZynethAssetRegistry`: curated token categories, risk tiers, execution-adapter permissions, and an execution pause. Administration uses two-step ownership transfer. It cannot transfer vault assets.
@@ -42,6 +44,7 @@ Risk tiers are human-curated eligibility labels, not quantitative risk measureme
 5. All proposed constituents must have nonzero balances at completion. Removed constituents must have zero remaining balance. Funding, swaps, metadata, and the vault nonce roll back together if any check fails. Adapter allowances are reset to zero after every successful trade.
 6. The user can rebalance or change style using another complete, owner-authorized plan. Top-ups use the same entry point.
 7. `withdrawToken(token, amount)` transfers directly to the immutable owner. Withdrawing a configured constituent or USDC permanently closes trading; assets can then be withdrawn individually. Other tokens accidentally sent to the vault can be recovered without closing it. `close()` closes trading without touching any tokens.
+8. For a user-agreed full exit, `liquidate(trades,expectedNonce,deadline)` sells every configured holding into USDC, pays sale fees, returns all net USDC and existing cash to the owner, and closes permanently. Incomplete sales revert atomically.
 
 An execution pause, disabled asset, or disabled adapter never disables direct withdrawals. A token issuer can still freeze its own token; separate withdrawals allow other positions to be recovered. Withdrawals cannot override a token's transfer restrictions. Direct native-currency transfers are rejected, but forced native currency can be recovered by the owner.
 

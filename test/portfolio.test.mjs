@@ -220,6 +220,72 @@ test("split sales carry rounding and direct asset-to-asset swaps cannot bypass U
   assert.equal(await f.usdc.balanceOf(f.outsider.address)-before,1n,"direct withdrawal is not another trade");
 });
 
+test("full liquidation pays sale fees, returns existing cash and net proceeds to the owner, and closes permanently",async t=>{
+  const f=await fixture(t);await tx(f.execute());await tx(f.usdc.mint(f.vault.target,123n));
+  await tx(f.registry.setAssetEnabled(f.tokens[0],false));
+  const before=await f.usdc.balanceOf(f.owner.address),treasury=await f.usdc.balanceOf(f.outsider.address);
+  const trades=f.tokens.map(token=>f.trade(token,f.usdc.target,100n,20000000n,19900000n));
+  const receipt=await tx(f.vault.liquidate(trades,1n,f.deadline));
+  assert.equal(await f.usdc.balanceOf(f.owner.address)-before,99500000n+123n);
+  assert.equal(await f.usdc.balanceOf(f.outsider.address)-treasury,500000n);
+  assert.equal(await f.usdc.balanceOf(f.vault.target),0n);assert.equal(await f.vault.closed(),true);assert.equal(await f.vault.nonce(),2n);
+  for(const token of f.asset.slice(0,5)){assert.equal(await token.balanceOf(f.vault.target),0n);assert.equal(await token.allowance(f.vault.target,f.adapter.target),0n);}
+  const result=receipt.logs.map(log=>{try{return f.vault.interface.parseLog(log);}catch{return null;}}).find(log=>log?.name==="Liquidated");
+  assert.equal(result.args.recipient,f.owner.address);assert.equal(result.args.usdcReturned,99500123n);
+  await reverts(()=>f.vault.liquidate([],2n,f.deadline),"VaultClosed",[f.vault.interface]);
+});
+
+test("liquidation rejects incomplete sales, purchases, foreign assets and unauthorized calls atomically",async t=>{
+  const f=await fixture(t);await tx(f.execute());
+  const trades=f.tokens.map(token=>f.trade(token,f.usdc.target,100n,20000000n,19900000n));
+  const owner=await f.usdc.balanceOf(f.owner.address),treasury=await f.usdc.balanceOf(f.outsider.address);
+  await reverts(()=>f.vault.connect(f.outsider).liquidate(trades,1n,f.deadline),"Unauthorized",[f.vault.interface]);
+  await reverts(()=>f.vault.liquidate(trades,0n,f.deadline),"InvalidNonce",[f.vault.interface]);
+  await reverts(()=>f.vault.liquidate(trades,1n,1n),"Expired",[f.vault.interface]);
+  await reverts(()=>f.vault.liquidate(trades.slice(0,4),1n,f.deadline),"UnsoldConstituent",[f.vault.interface]);
+  await reverts(()=>f.vault.liquidate([...trades,f.trade(f.usdc.target,f.tokens[0])],1n,f.deadline),"InvalidTrade",[f.vault.interface]);
+  await reverts(()=>f.vault.liquidate([f.trade(f.asset[7].target,f.usdc.target)],1n,f.deadline),"InvalidTrade",[f.vault.interface]);
+  const failed=[...trades];failed[4]={...failed[4],minAmountOut:20000000n};
+  await reverts(()=>f.vault.liquidate(failed,1n,f.deadline),"InsufficientOutput",[f.vault.interface]);
+  assert.equal(await f.usdc.balanceOf(f.owner.address),owner);assert.equal(await f.usdc.balanceOf(f.outsider.address),treasury);
+  assert.equal(await f.vault.nonce(),1n);assert.equal(await f.vault.closed(),false);
+  for(const token of f.asset.slice(0,5))assert.equal(await token.balanceOf(f.vault.target),100n);
+});
+
+test("a frozen constituent or execution pause blocks liquidation without blocking direct recovery of other assets",async t=>{
+  const f=await fixture(t);await tx(f.execute());
+  const trades=f.tokens.map(token=>f.trade(token,f.usdc.target,100n,20000000n,19900000n));
+  const treasury=await f.usdc.balanceOf(f.outsider.address);
+  await tx(f.registry.setExecutionPaused(true));
+  await reverts(()=>f.vault.liquidate(trades,1n,f.deadline),"ExecutionPaused",[f.vault.interface]);
+  await tx(f.registry.setExecutionPaused(false));await tx(f.asset[4].setFrozen(true));
+  await reverts(()=>f.vault.liquidate(trades,1n,f.deadline),"Frozen",[f.asset[4].interface]);
+  assert.equal(await f.usdc.balanceOf(f.outsider.address),treasury);assert.equal(await f.vault.nonce(),1n);
+  await tx(f.vault.withdrawToken(f.tokens[0],100n));assert.equal(await f.asset[0].balanceOf(f.owner.address),100n);
+});
+
+test("a cash-only empty vault can return USDC and close without charging a sale fee",async t=>{
+  const f=await fixture(t);await tx(f.usdc.mint(f.vault.target,100000000n));const before=await f.usdc.balanceOf(f.owner.address);
+  await tx(f.vault.liquidate([],0n,f.deadline));
+  assert.equal(await f.usdc.balanceOf(f.owner.address)-before,100000000n);assert.equal(await f.usdc.balanceOf(f.outsider.address),0n);
+  assert.equal(await f.vault.closed(),true);
+});
+
+test("a blocked owner payout or fee recipient rolls back the entire liquidation",async t=>{
+  const f=await fixture(t);await tx(f.execute());
+  const before=await f.usdc.balanceOf(f.owner.address),treasury=await f.usdc.balanceOf(f.outsider.address);
+  const trades=f.tokens.map(token=>f.trade(token,f.usdc.target,100n,20000000n,19900000n));
+  for(const recipient of [f.owner.address,f.outsider.address]){
+    await tx(f.usdc.setRecipientBlocked(recipient,true));
+    await reverts(()=>f.vault.liquidate(trades,1n,f.deadline),"BlockedRecipient",[f.usdc.interface]);
+    await tx(f.usdc.setRecipientBlocked(recipient,false));
+    assert.equal(await f.usdc.balanceOf(f.owner.address),before);assert.equal(await f.usdc.balanceOf(f.outsider.address),treasury);
+    assert.equal(await f.vault.closed(),false);assert.equal(await f.vault.nonce(),1n);
+    assert.equal(await f.usdc.balanceOf(f.vault.target),0n);
+    for(const token of f.asset.slice(0,5))assert.equal(await token.balanceOf(f.vault.target),100n);
+  }
+});
+
 test("only the owner can execute, withdraw tokens, close, or recover native currency", async (t) => {
   const f = await fixture(t);
   const other = f.vault.connect(f.outsider);

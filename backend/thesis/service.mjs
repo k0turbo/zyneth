@@ -109,10 +109,12 @@ export class ThesisService {
   }
 
   async propose(raw,grant) {
-    const proposal=proposalInputSchema.parse(raw),universe=await this.universe(grant),assets=new Map(universe.assets.map(a=>[a.assetId,a]));
-    requireExecution(proposal.action==="create_vault"?grant.context.vault===null:grant.context.vault!==null,"INVALID_ACTION","Creation requires a pre-vault conversation; trading requires an owned vault");
+    const proposal=proposalInputSchema.parse(raw);
     if(proposal.execution)requireExecution(proposal.execution.slippageBps<=(grant.context.slippageBps??this.planner.config.policy.maxSlippageBps)
       &&proposal.execution.slippageBps<=this.planner.config.policy.maxSlippageBps,"SLIPPAGE_POLICY","The proposed limit exceeds the authorized or platform bound");
+    if(proposal.action==="liquidate")return this.proposeLiquidation(proposal,grant);
+    const universe=await this.universe(grant),assets=new Map(universe.assets.map(a=>[a.assetId,a]));
+    requireExecution(proposal.action==="create_vault"?grant.context.vault===null:grant.context.vault!==null,"INVALID_ACTION","Creation requires a pre-vault conversation; trading requires an owned vault");
     if(proposal.action==="rebalance"){
       for(const order of proposal.execution.orders)requireExecution(this.catalog.assets.has(order.tokenIn)&&this.catalog.assets.has(order.tokenOut)&&order.tokenIn!==order.tokenOut
         &&(order.tokenIn===this.catalog.cash.id||order.tokenOut===this.catalog.cash.id),"INVALID_ORDER","Rebalance orders must use reviewed assets and USDC settlement");
@@ -140,12 +142,30 @@ export class ThesisService {
     return {...result,agreementDigest:proposalDigest(result)};
   }
 
+  async proposeLiquidation(proposal,grant){
+    requireExecution(grant.context.vault!==null,"INVALID_ACTION","Liquidation requires an owned vault");
+    const portfolio=await this.portfolio(grant),holdings=portfolio.positions.filter(row=>!row.settlementCash);
+    requireExecution(!portfolio.closed,"VAULT_CLOSED","Vault trading is closed",409);
+    requireExecution(holdings.length===5&&holdings.every(row=>row.assetId),"UNKNOWN_ASSET","Liquidation requires reviewed catalog entries for all holdings");
+    for(const order of proposal.execution.orders)requireExecution(order.tokenOut===this.catalog.cash.id&&holdings.some(row=>row.assetId===order.tokenIn),
+      "INVALID_ORDER","Liquidation must sell existing constituents into USDC");
+    for(const row of holdings){const total=proposal.execution.orders.filter(order=>order.tokenIn===row.assetId).reduce((sum,order)=>sum+BigInt(order.amountIn),0n);
+      requireExecution(total===BigInt(row.amount),"INCOMPLETE_LIQUIDATION","Propose exact full balances for every holding");}
+    const expiresAt=Math.min(grant.exp,Math.floor(this.now()/1000)+300),authorization=grantFingerprint(grant),tradingFees=tradingFeePolicy(this.planner.config);
+    validateGrant(grant,Math.floor(this.now()/1000));
+    const researchId=fingerprint({basis:"onchain_liquidation_holdings",nonce:portfolio.nonce,positions:portfolio.positions});
+    const id=fingerprint({authorization,researchId,proposal,tradingFees});
+    const result={id,authorization,researchId,expiresAt,...proposal,style:grant.context.style,mode:grant.context.mode,
+      budgetUsdc:grant.context.budgetUsdc,tradingFees,status:"proposal",notice:"Full liquidation: sell all configured holdings, pay 0.5% on actual USDC sale proceeds, return net proceeds and existing cash to the immutable owner, and permanently close the vault. No new wallet funding."};
+    return {...result,agreementDigest:proposalDigest(result)};
+  }
+
   async checkProposal(raw,grant,saved){
     const {proposalId}=prepareInputSchema.parse(raw);validateGrant(grant,Math.floor(this.now()/1000));
     requireExecution(saved?.id===proposalId && saved.authorization===grantFingerprint(grant),"PROPOSAL_SCOPE_MISMATCH","Proposal does not match the current owner, vault, style, and funding authorization",409);
     requireExecution(saved.expiresAt>Math.floor(this.now()/1000),"PROPOSAL_EXPIRED","Refresh the proposal and evidence before preparing execution",409);
     const refreshed=await this.propose({action:saved.action,thesis:saved.thesis,executionExplanation:saved.executionExplanation,allocations:saved.allocations,execution:saved.execution},grant);
-    requireExecution(refreshed.id===saved.id,"RESEARCH_CHANGED","Research changed; review a new proposal before preparation",409);
+    requireExecution(refreshed.id===saved.id,"RESEARCH_CHANGED","Proposal research or holding balances changed; review a new proposal before preparation",409);
     requireExecution(fingerprint(saved.tradingFees)===fingerprint(refreshed.tradingFees),"FEE_TERMS_CHANGED","Review and agree to the current trading fee terms",409);
     return refreshed;
   }
@@ -162,7 +182,8 @@ export class ThesisService {
     const context=await this.scope(grant),nonce=((await this.chain.read(grant.context.vault,vaultInterface,"nonce",[],context))[0]).toString();
     requireExecution(agreement.nonce===nonce,"AGREEMENT_STALE","Vault changed since the user's agreement",409);
     const common={owner:grant.context.owner,vault:grant.context.vault,style:grant.context.style,slippageBps:saved.execution.slippageBps,ttlSeconds:90};
-    const plan=saved.action==="rebalance"?await this.planner.prepare({...common,depositUsdc:"0",targetAssets:saved.allocations.map(row=>row.assetId),orders:saved.execution.orders})
+    const plan=saved.action==="liquidate"?await this.planner.prepareLiquidation({...common,orders:saved.execution.orders})
+      :saved.action==="rebalance"?await this.planner.prepare({...common,depositUsdc:"0",targetAssets:saved.allocations.map(row=>row.assetId),orders:saved.execution.orders})
       :await this.planner.prepareBasket({...common,budgetUsdc:grant.context.budgetUsdc,allocations:saved.allocations.map(({assetId,weightBps})=>({assetId,weightBps}))});
     validateGrant(grant,Math.floor(this.now()/1000));
     requireExecution(saved.expiresAt>Math.floor(this.now()/1000),"PROPOSAL_EXPIRED","Refresh the proposal before presenting an execution request",409);

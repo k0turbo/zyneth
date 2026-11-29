@@ -51,9 +51,10 @@ export class BaseRpcChain {
     requireExecution(!(await this.read(config.registry.address, registryInterface, "executionPaused", [], context))[0], "EXECUTION_PAUSED", "Execution is paused", 409);
     const ownerCode = await this.provider.send("eth_getCode", [intent.owner, context.tag]);
     requireExecution(ownerCode === "0x", "UNSUPPORTED_ACCOUNT", "This transaction mode requires an undelegated EOA wallet");
-    try { await this.read(config.registry.address, registryInterface, "validateBasket", [targetTokens, styleNumber(intent.style)], context); }
-    catch (error) { if (error instanceof ExecutionError) throw error; throw new ExecutionError("INVALID_BASKET", "Basket does not satisfy current registry composition, eligibility, or style rules"); }
     const currentTokens = [...(await this.read(intent.vault, vaultInterface, "tokens", [], context))[0]];
+    if(intent.action==="liquidate")requireExecution(currentTokens.every((token,i)=>sameAddress(token,targetTokens[i])),"INVALID_BASKET","Liquidation must use this vault's existing constituents");
+    else try { await this.read(config.registry.address, registryInterface, "validateBasket", [targetTokens, styleNumber(intent.style)], context); }
+    catch (error) { if (error instanceof ExecutionError) throw error; throw new ExecutionError("INVALID_BASKET", "Basket does not satisfy current registry composition, eligibility, or style rules"); }
     const nonce = (await this.read(intent.vault, vaultInterface, "nonce", [], context))[0];
     const balances = new Map();
     for (const token of new Set([...currentTokens, ...targetTokens, config.usdc].map(token => token.toLowerCase()))) {

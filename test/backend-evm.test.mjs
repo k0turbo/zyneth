@@ -13,6 +13,7 @@ import {parseResearch} from "../backend/thesis/research.mjs";
 import {issueAgentGrant} from "../backend/thesis/policy.mjs";
 import {verifyPortfolioApplication} from "./helpers/portfolio-app.mjs";
 import {agreedGrant} from "./helpers/agreement.mjs";
+import {checkDeployment} from "../backend/deployment-check.mjs";
 
 let compiled,anvil;
 const weth="0x4200000000000000000000000000000000000006";
@@ -26,7 +27,7 @@ async function tx(p){return(await p).wait();}
 test("private HTTP preparation, real approval, full vault simulation and owner execution agree on an isolated EVM",async t=>{
   const provider=new JsonRpcProvider(anvil.url,undefined,{cacheTimeout:-1,batchMaxCount:1});provider.pollingInterval=10;t.after(()=>provider.destroy());
   const admin=await provider.getSigner(0),owner=await provider.getSigner(1);
-  const cash=await deploy("MockERC20",admin,["USDC"]);
+  const cash=await deploy("MockUSDC",admin);
   // Only this isolated mock-chain fixture installs test code at protocol predeploy addresses.
   const wethTemplate=await deploy("MockERC20",admin,["WETH"]);
   await provider.send("anvil_setCode",[weth,await provider.getCode(wethTemplate.target)]);
@@ -53,8 +54,12 @@ test("private HTTP preparation, real approval, full vault simulation and owner e
     assets:[{id:"USDC",address:cash.target},...constituents.map((a,i)=>({id:`asset${i}`,address:a.target}))],
     adapters:[{id:"classic",kind:"classic",deployment:await deployment(adapter),router:await deployment(router),factory:await deployment(poolFactory)}],
     routes:[...constituents.map((a,i)=>({id:`buy${i}`,adapterId:"classic",tokens:["USDC",`asset${i}`],stable:[false]})),
+      ...constituents.map((a,i)=>({id:`sell${i}`,adapterId:"classic",tokens:[`asset${i}`,"USDC"],stable:[false]})),
       {id:"gas",adapterId:"classic",tokens:["asset0","USDC"],stable:[false]}],gasRouteId:"gas"});
   const planner=new ExecutionPlanner(config,new BaseRpcChain(provider,config,buildCatalog(config)));
+  const deploymentReport=await checkDeployment(planner);
+  assert.equal(deploymentReport.status,"configuration_verified");assert.equal(deploymentReport.releaseApproved,false);
+  assert.equal(deploymentReport.verifiedRouteCount,11);assert.equal(deploymentReport.styleAvailability.volatile,false);
   const serviceToken="isolated-test-service-credential-32-plus";
   const app=buildServer({planner,serviceToken});t.after(()=>app.close());
   const body={owner:owner.address,vault:vaultAddress,style:"safe",budgetUsdc:"1000",allocations:constituents.map((a,i)=>({assetId:`asset${i}`,weightBps:2000}))};
@@ -83,8 +88,8 @@ test("private HTTP preparation, real approval, full vault simulation and owner e
   assert.equal(await cash.balanceOf(admin.address)-treasuryBefore,5n);assert.equal(await cash.balanceOf(router.target)-routerBefore,995n);
   for(const constituent of constituents)assert.equal(await constituent.balanceOf(vaultAddress),100n);
   assert.equal(await cash.allowance(vaultAddress,adapter.target),0n);assert.equal(await cash.allowance(adapter.target,router.target),0n);
-  await t.test("social account to empty vault, validated agent review, purchase receipts and creation reorg",async subtest=>{
-    await verifyPortfolioApplication(subtest,{provider,thesis,cash,oldOwner:owner,bootstrapAssets:constituents.map((a,i)=>`asset${i}`)});
+  await t.test("social account to purchase, full-sale payout, vault closure and canonical receipt reorgs",async subtest=>{
+    await verifyPortfolioApplication(subtest,{provider,thesis,cash,registry,oldOwner:owner,bootstrapAssets:constituents.map((a,i)=>`asset${i}`)});
   });
   await tx(vault.close());
   const closed=await app.inject({method:"POST",url:"/v1/baskets/prepare",headers:{authorization:`Bearer ${serviceToken}`},payload:body});

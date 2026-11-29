@@ -90,6 +90,16 @@ test("sell quotes and funding floors subtract the USDC fee before funding a repl
   await assert.rejects(f.planner.prepare({...request,orders:[request.orders[0],{...request.orders[1],amountIn:"100000000"}]}),{code:"SIMULATION_FAILED"});
 });
 
+test("a cash-only exit needs no DEX quote and reports no invented USDC gas conversion",async()=>{
+  const f=fixture(),validate=f.chain.validateVault;
+  f.chain.validateVault=async(...args)=>{const state=await validate(...args);state.balances.set(f.config.usdc.toLowerCase(),123n);return state;};
+  f.chain.quote=async()=>{throw Error("Cash-only exit must not depend on a DEX");};
+  f.chain.simulate=async(intent,data)=>{assert.equal(vaultInterface.decodeFunctionData("liquidate",data)[0].length,0);return {estimate:100000n,gasLimit:130000n,l1Fee:0n,operatorFee:0n,totalFee:100n};};
+  const plan=await f.planner.prepare({action:"liquidate",owner:f.request.owner,vault:f.request.vault,style:"safe",targetAssets:f.request.allocations.map(row=>row.assetId),depositUsdc:"0",orders:[]});
+  assert.equal(plan.action,"liquidate");assert.equal(plan.liquidation.minimumUsdcReturned,"123");assert.equal(plan.liquidation.recipient,f.request.owner);
+  assert.equal(plan.fees.referenceFeeUsdc,null);assert.equal(plan.tradingFees.totalQuotedFeeUsdc,"0");assert.equal(plan.routeSearch.feeConversion,"not_quoted");
+});
+
 test("strict proposal boundary rejects invented assets, extra calldata, excess slippage, and invalid weights",async()=>{
   const f=fixture();
   await assert.rejects(f.planner.prepareBasket({...f.request,calldata:"0x1234"}));

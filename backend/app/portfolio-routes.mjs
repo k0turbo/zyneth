@@ -36,7 +36,7 @@ export function registerPortfolioRoutes(app,{store,current,portfolio,agent,pool=
     requireExecution(agreement.proposalId===proposalId&&agreement.termsHash===proposalDigest(proposal),"AGREEMENT_REQUIRED","Agreement does not match these proposal terms",409);
     const result=await portfolio.purchase(conversation.context,proposal,agreement);
     requireExecution((await portfolio.nonce(profile.wallet,conversation.context.vault)??"uncreated")===conversation.initial_nonce
-      &&(result.kind!=="execute"||result.payload.expectedVaultNonce===conversation.initial_nonce),"INTENT_STALE","Vault changed during preparation; authorize a new intent",409);
+      &&(!["execute","liquidate"].includes(result.kind)||result.payload.expectedVaultNonce===conversation.initial_nonce),"INTENT_STALE","Vault changed during preparation; authorize a new intent",409);
     signal.throwIfAborted();
     currentIntent(conversation,profile.id);
     store.agreement(agreementId,profile.id,conversation.id);

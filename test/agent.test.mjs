@@ -131,6 +131,25 @@ test("fee disclosure is part of agreement and changed recipients require a fresh
   assert.equal(f.prepared(),null);
 });
 
+test("full liquidation comes from explicit user scope, exact holdings and agreement without requiring investment research",async()=>{
+  const f=fixture(),grant=decode(issueAgentGrant({...context,mode:"liquidate",budgetUsdc:"0"},secret));
+  f.service.research=async()=>{throw Error("Research unavailable during exit");};
+  const input={action:"liquidate",thesis:"The user requested a full exit",executionExplanation:"Sell every holding, pay the sale fee, return USDC to the owner and close",
+    allocations:[],execution:{slippageBps:50,orders:f.input.allocations.map(row=>({tokenIn:row.assetId,tokenOut:"USDC",amountIn:"100",minAmountOut:"99"}))}};
+  const saved=await f.service.propose(input,grant);assert.deepEqual(saved.allocations,[]);assert.equal(saved.tradingFees.rateBps,50);
+  await assert.rejects(f.service.prepare({proposalId:saved.id},grant,saved),{code:"AGREEMENT_REQUIRED"});
+  let prepared;
+  f.planner.prepareLiquidation=async body=>{prepared=body;return {status:"ready",action:"liquidate"};};
+  assert.equal((await f.service.prepare({proposalId:saved.id},agreedGrant(grant,saved),saved)).action,"liquidate");
+  assert.deepEqual(prepared.orders,input.execution.orders);assert.equal(prepared.owner,context.owner);assert.equal(prepared.depositUsdc,undefined);
+  const partial=structuredClone(input);partial.execution.orders[0].amountIn="99";
+  await assert.rejects(f.service.propose(partial,grant),{code:"INCOMPLETE_LIQUIDATION"});
+  const buy=structuredClone(input);buy.execution.orders[0]={tokenIn:"USDC",tokenOut:"crypto1",amountIn:"100",minAmountOut:"99"};
+  await assert.rejects(f.service.propose(buy,grant),{code:"INVALID_ORDER"});
+  assert.throws(()=>issueAgentGrant({...context,mode:"liquidate",budgetUsdc:"1"},secret));
+  assert.throws(()=>issueAgentGrant({...context,vault:null,mode:"liquidate",budgetUsdc:"0"},secret));
+});
+
 test("a pre-vault user conversation proposes its own basket and creation needs agreement",async()=>{
   const f=fixture(),grant=decode(issueAgentGrant({...context,vault:null,mode:"discuss",budgetUsdc:"0"},secret));
   assert.deepEqual((await f.service.portfolio(grant)).positions,[]);

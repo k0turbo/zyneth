@@ -39,8 +39,8 @@ export class PortfolioService {
     for(let i=cursor;i<Math.min(total,cursor+10);i++)vaults.push((await this.chain.read(this.config.factory.address,factory,"vaultAt",[owner,i],ctx))[0]);
     return {vaults,total,nextCursor:cursor+10<total?cursor+10:null,block:{number:ctx.number,hash:ctx.hash}};
   }
-  async assetDetails(addresses,ctx){
-    const research=await this.thesis.research();
+  async assetDetails(addresses,ctx,{includeResearch=true}={}){
+    const research=includeResearch?await this.thesis.research():{assets:[]};
     return Promise.all(addresses.map(async address=>{
       const known=this.catalog.byAddress.get(address.toLowerCase()),record=research.assets.find(row=>row.assetId===known?.id);
       const decimals=Number((await this.chain.read(address,metadata,"decimals",[],ctx))[0]);
@@ -96,7 +96,7 @@ export class PortfolioService {
     }
     requireExecution(plan.status==="ready","INVALID_PLAN","Execution plan unavailable",503);
     const ctx=await this.requireOwner(context.owner,context.vault);
-    return {kind:"execute",payload:{...plan,assets:await this.assetDetails(plan.targetAssets.map(id=>this.catalog.assets.get(id).address),ctx)},expiresAt:Math.min(plan.expiresAt,proposal.expiresAt)};
+    return {kind:plan.action==="liquidate"?"liquidate":"execute",payload:{...plan,assets:await this.assetDetails(plan.targetAssets.map(id=>this.catalog.assets.get(id).address),ctx,{includeResearch:plan.action!=="liquidate"})},expiresAt:Math.min(plan.expiresAt,proposal.expiresAt)};
   }
   async validate(profile,review){
     const now=Math.floor(Date.now()/1000),{payload,context}=review,call=payload.transaction;
@@ -116,11 +116,18 @@ export class PortfolioService {
         requireExecution((await this.chain.read(this.config.usdc,tokenInterface,"allowance",[context.owner,context.vault],ctx))[0]<BigInt(context.budgetUsdc),"REVIEW_STALE","Allowance is sufficient; request a fresh execution review",409);
         await this.chain.validateVault({owner:context.owner,vault:context.vault,style:context.style,depositUsdc:context.budgetUsdc},payload.assets.map(row=>row.address),ctx);
       }else{
-        requireExecution(review.kind==="execute"&&sameAddress(call.to,context.vault),"INVALID_REVIEW","Invalid execution target",409);
-        const decoded=vaultInterface.decodeFunctionData("execute",call.data);
-        requireExecution(decoded[1]===BigInt(context.style==="safe"?0:1)&&decoded[2]===BigInt(context.budgetUsdc)&&decoded[5]>=BigInt(now+this.config.policy.minSigningSeconds),"INVALID_REVIEW","Execution authorization changed or expired",409);
-        requireExecution(sameTokens([...decoded[0]],payload.targetAssets.map(id=>this.catalog.assets.get(id)?.address))
-          &&decoded[4]===BigInt(payload.expectedVaultNonce),"INVALID_REVIEW","Execution basket or nonce differs from the review",409);
+        requireExecution(["execute","liquidate"].includes(review.kind)&&sameAddress(call.to,context.vault),"INVALID_REVIEW","Invalid execution target",409);
+        if(review.kind==="liquidate"){
+          const decoded=vaultInterface.decodeFunctionData("liquidate",call.data);
+          requireExecution(context.mode==="liquidate"&&context.budgetUsdc==="0"&&payload.liquidation.closesVault===true
+            &&sameAddress(payload.liquidation.recipient,profile.wallet)&&decoded[1]===BigInt(payload.expectedVaultNonce)
+            &&decoded[2]>=BigInt(now+this.config.policy.minSigningSeconds),"INVALID_REVIEW","Liquidation authorization changed or expired",409);
+        }else{
+          const decoded=vaultInterface.decodeFunctionData("execute",call.data);
+          requireExecution(decoded[1]===BigInt(context.style==="safe"?0:1)&&decoded[2]===BigInt(context.budgetUsdc)&&decoded[5]>=BigInt(now+this.config.policy.minSigningSeconds),"INVALID_REVIEW","Execution authorization changed or expired",409);
+          requireExecution(sameTokens([...decoded[0]],payload.targetAssets.map(id=>this.catalog.assets.get(id)?.address))
+            &&decoded[4]===BigInt(payload.expectedVaultNonce),"INVALID_REVIEW","Execution basket or nonce differs from the review",409);
+        }
         for(const order of payload.orders){const route=this.catalog.routes.get(order.routeId);requireExecution(route,"INVALID_REVIEW","Unknown route",409);await this.chain.checkRoute(route,ctx);}
       }
     }
@@ -164,6 +171,15 @@ export class PortfolioService {
       requireExecution(vault,"INVALID_RECEIPT","Vault creation event does not match the review",409);
       await this.requireOwner(profile.wallet,vault);
     }
-    return {status,nonce,blockNumber,blockHash,confirmations,confirmationPolicy:"two_Base_L2_blocks_not_Ethereum_finality",...(vault?{vault}:{})};
+    let liquidation;
+    if(review.kind==="liquidate"){
+      for(const log of receipt.logs){if(!sameAddress(log.address,review.context.vault))continue;
+        let parsed;try{parsed=vaultInterface.parseLog(log);}catch{continue;}
+        if(parsed?.name==="Liquidated"&&sameAddress(parsed.args.recipient,profile.wallet)&&parsed.args.nonce===BigInt(review.payload.expectedVaultNonce))
+          liquidation={recipient:parsed.args.recipient,usdcReturned:parsed.args.usdcReturned.toString(),closesVault:true};
+      }
+      requireExecution(liquidation&&BigInt(liquidation.usdcReturned)>=BigInt(review.payload.liquidation.minimumUsdcReturned),"INVALID_RECEIPT","Liquidation receipt does not match the review",409);
+    }
+    return {status,nonce,blockNumber,blockHash,confirmations,confirmationPolicy:"two_Base_L2_blocks_not_Ethereum_finality",...(vault?{vault}:{}),...(liquidation?{liquidation}:{})};
   }
 }
