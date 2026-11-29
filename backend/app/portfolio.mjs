@@ -2,6 +2,7 @@ import {Interface} from "ethers";
 import {requireExecution,ExecutionError} from "../errors.mjs";
 import {factoryInterface,registryInterface,vaultInterface,tokenInterface,sameAddress} from "../routes.mjs";
 import {grantInputSchema,GRANT_ISSUER,GRANT_AUDIENCE} from "../thesis/policy.mjs";
+import {tradingFeePolicy} from "../trading-fees.mjs";
 
 const factory=new Interface(["function vaultCount(address) view returns(uint256)","function vaultAt(address,uint256) view returns(address)",
   "function createVault(address[5],uint8) returns(address)","event VaultCreated(address indexed owner,address indexed vault,uint8 style,address[5] tokens)"]);
@@ -26,6 +27,7 @@ export class PortfolioService {
     await this.chain.verifyDeployment(this.config.factory,ctx);await this.chain.verifyDeployment(this.config.registry,ctx);
     requireExecution(sameAddress((await this.chain.read(this.config.factory.address,factoryInterface,"registry",[],ctx))[0],this.config.registry.address)
       &&sameAddress((await this.chain.read(this.config.registry.address,registryInterface,"usdc",[],ctx))[0],this.config.usdc),"DEPLOYMENT_MISMATCH","Deployment binding changed",503);
+    await this.chain.verifyTradingFees(ctx);
     return ctx;
   }
   async requireOwner(owner,vault){return this.thesis.scope(internalGrant(readContext(owner,vault)));}
@@ -80,7 +82,7 @@ export class PortfolioService {
     await this.chain.read(this.config.registry.address,registryInterface,"validateBasket",[tokens,styleNumber],ctx);
     const count=(await this.chain.read(this.config.factory.address,factory,"vaultCount",[owner],ctx))[0];
     const call=await this.costedCall(owner,this.config.factory.address,factory.encodeFunctionData("createVault",[tokens,styleNumber]),ctx);
-    return {kind:"create_vault",context,payload:{...call,creation:{tokens,count:count.toString()},style,assets:await this.assetDetails(tokens,ctx),
+    return {kind:"create_vault",context,payload:{...call,tradingFees:{policy:tradingFeePolicy(this.config),chargedUsdc:"0"},creation:{tokens,count:count.toString()},style,assets:await this.assetDetails(tokens,ctx),
       notice:"Creates an empty vault using the agent's exact user-agreed basket and style. Spends network gas only; no USDC is invested."},expiresAt:Math.min(call.expiresAt,agreement.expiresAt)};
   }
   async purchase(context,proposal,agreement){

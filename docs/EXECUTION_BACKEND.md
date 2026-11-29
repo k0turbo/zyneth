@@ -25,6 +25,7 @@ Place an authenticated application backend in front of it. That backend must ver
 | `chainId` | Must be 8453. The RPC chain ID is checked on each preparation. |
 | `registry`, `factory` | `{address, codeHash}` of the reviewed Zyneth deployments. Vaults must be indexed by this factory. |
 | `usdc` | Reviewed Base USDC settlement address. |
+| `feeRecipient` | Required immutable USDC fee recipient; production must use `0x82b623C918c198CCea1CB2648d6167b7ae4101D8`. Factory/vault bindings are checked onchain. |
 | `assets` | Unique `{id,address}` entries, including USDC and all route intermediates. Token amounts are base-unit decimal strings; reviewed metadata/decimals for display belong in the application catalog. |
 | `adapters` | Unique `id`, `kind`, and `{address,codeHash}` for `deployment` and `router`. Classic requires `factory`; Slipstream requires `factory` and `quoter`; v4 requires `poolManager`, `permit2`, and `quoter`. |
 | `routes` | Unique `id`, `adapterId`, two to four token IDs. Classic adds one `stable` flag per hop; Slipstream adds `tickSpacing` per hop; v4 requires two tokens and full `poolKey` (`currency0`, `currency1`, `fee`, `tickSpacing`, `hooks`), with optional bounded `hookData`. |
@@ -58,6 +59,8 @@ Routes are operator curated. They must also pass the registry adapter permission
 ```
 
 Placeholders deliberately require substitution from the deployment catalog. Weight sum must be 10000 and IDs unique. Largest-remainder rounding allocates every USDC unit with deterministic ties; every order must remain nonzero. This splits the new deposit, not the market value of the entire vault.
+
+The budget includes the [0.5% trading fee](TRADING_FEES.md). A 100-USDC deposit authorizes exactly 100 USDC, with 99.50 invested before DEX costs. `amountIn` is gross for buys; `minAmountOut` is after-fee USDC for sales. Quotes use actual net DEX inputs and downstream buys use net sale minimums. `tradingFees` discloses protocol fees separately from network `fees`. Both rebalance sides incur the fee.
 
 `POST /v1/plans/prepare` accepts the same `owner`, `vault`, `style`, optional `slippageBps` and `ttlSeconds`, plus `targetAssets` (five IDs), `depositUsdc` (can be `"0"`), and one to twenty `orders` of `{tokenIn,tokenOut,amountIn}`. Each order buys from USDC or sells into USDC. Input tokens must belong to the current or proposed basket, or be USDC; outputs must be proposed constituents or USDC. The caller specifies order quantities and sequence. Spendability is checked against existing balances plus deposit and **minimum** preceding proceeds. The contract simulation also enforces nonzero final positions and zero removed positions.
 

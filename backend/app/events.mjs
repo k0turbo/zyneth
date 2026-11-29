@@ -2,11 +2,12 @@ import {z} from "zod";
 import {fingerprint,grantFingerprint,proposalInputSchema,proposalDigest} from "../thesis/policy.mjs";
 import {internalGrant} from "./portfolio.mjs";
 import {requireExecution} from "../errors.mjs";
+import {tradingFeeSchema} from "../trading-fees.mjs";
 
 const hash=z.string().regex(/^0x[0-9a-f]{64}$/);
 const outputSchema=z.object({id:hash,authorization:hash,researchId:hash,expiresAt:z.number().int().positive(),
   style:z.enum(["safe","volatile"]),mode:z.enum(["discuss","deposit","rebalance"]),budgetUsdc:z.string(),status:z.literal("proposal"),
-  action:z.enum(["create_vault","deposit","rebalance"]),executionExplanation:z.string(),execution:z.unknown(),thesis:z.string(),allocations:z.array(z.unknown())});
+  action:z.enum(["create_vault","deposit","rebalance"]),executionExplanation:z.string(),execution:z.unknown(),thesis:z.string(),allocations:z.array(z.unknown()),tradingFees:tradingFeeSchema});
 const tools=new Set(["get_investment_universe","get_portfolio","get_market_snapshot","propose_basket","prepare_purchase"]);
 const usageSchema=z.object({inputTokens:z.number().int().nonnegative(),outputTokens:z.number().int().nonnegative(),
   cacheReadTokens:z.number().int().nonnegative(),cacheWriteTokens:z.number().int().nonnegative(),costUsd:z.number().nonnegative().optional()});
@@ -31,11 +32,11 @@ export function projectEvent(store,conversation,event){
     if(!name)return null;
     if(data.outcome!=="completed")return {id,type:"activity",callId:data.callId,tool:name,status:"failed"};
     if(name==="propose_basket"){
-      if(data.output?.action===undefined)return null; // Legacy artifacts require a fresh, explained proposal and user agreement.
+      if(data.output?.action===undefined||data.output?.tradingFees===undefined)return null; // Legacy artifacts require a fresh fee-disclosed proposal.
       const value=outputSchema.parse(data.output),proposal=proposalInputSchema.parse({action:value.action,thesis:value.thesis,executionExplanation:value.executionExplanation,allocations:value.allocations,execution:value.execution}),authorization=grantFingerprint(internalGrant(conversation.context));
       if(value.authorization!==authorization)return null; // Historical intent: never restore it as the current actionable proposal.
       requireExecution(value.style===conversation.context.style&&value.mode===conversation.context.mode
-        &&value.budgetUsdc===conversation.context.budgetUsdc&&value.id===fingerprint({authorization,researchId:value.researchId,proposal}),
+        &&value.budgetUsdc===conversation.context.budgetUsdc&&value.id===fingerprint({authorization,researchId:value.researchId,proposal,tradingFees:value.tradingFees}),
         "INVALID_AGENT_RESPONSE","Proposal does not match the authorized conversation",503);
       const saved={...value,...proposal};saved.agreementDigest=proposalDigest(saved);store.saveProposal(conversation.id,saved,position);
       return {id,type:"proposal",proposal:saved};

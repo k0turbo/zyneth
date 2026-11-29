@@ -8,6 +8,7 @@ export const hopType = "tuple(address tokenOut,int24 tickSpacing)[]";
 export const vaultInterface = new Interface([
   "function owner() view returns(address)", "function registry() view returns(address)", "function nonce() view returns(uint256)",
   "function closed() view returns(bool)", "function tokens() view returns(address[5])",
+  "function feeRecipient() view returns(address)", "function TRADE_FEE_BPS() view returns(uint256)",
   "function execute(address[5],uint8,uint256,tuple(address adapter,address tokenIn,address tokenOut,uint256 amountIn,uint256 minAmountOut,bytes data)[],uint256,uint256)",
 ]);
 export const tokenInterface = new Interface([
@@ -17,7 +18,7 @@ export const registryInterface = new Interface([
   "function usdc() view returns(address)", "function executionPaused() view returns(bool)", "function adapters(address) view returns(bool)",
   "function validateBasket(address[5],uint8) view",
 ]);
-export const factoryInterface = new Interface(["function registry() view returns(address)", "function isVault(address) view returns(bool)"]);
+export const factoryInterface = new Interface(["function registry() view returns(address)", "function isVault(address) view returns(bool)", "function feeRecipient() view returns(address)"]);
 export const adapterInterface = new Interface([
   "function router() view returns(address)", "function factory() view returns(address)", "function poolManager() view returns(address)",
   "function permit2() view returns(address)", "function allowedPools(bytes32) view returns(bool)",

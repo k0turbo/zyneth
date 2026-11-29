@@ -30,7 +30,7 @@ The proposal's slippage is explicit and must fit any user-authorized ceiling and
 
 ## Recording actual user agreement
 
-Every validated proposal returns an `agreementDigest`. It hashes its identity, scope, research, expiry, action, explanation, percentages, evidence, order quantities and execution limits.
+Every validated proposal returns an `agreementDigest`. It hashes its identity, scope, research, expiry, action, explanation, percentages, evidence, order quantities, execution limits and server-supplied `tradingFees` policy/recipient. See [USDC trading fees](TRADING_FEES.md) for inclusive buy inputs and net sale floors. Fee terms must be displayed before agreement; changing them requires renewed agreement.
 
 The frontend must display the agent's proposal and provide a user-operated agreement action in the chat. On that action, send:
 

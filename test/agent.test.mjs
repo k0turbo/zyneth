@@ -29,14 +29,14 @@ function fixture() {
   let prepared=null;
   const metadata=new Map(rows.map((a,i)=>[a.address,[i===3||i===4?1n:0n,i===5?1n:0n,true,true]]));
   const chain={async snapshot(){return {number:100,hash:`0x${"11".repeat(32)}`,timestamp:Math.floor(clock.value/1000)};},
-    async verifyDeployment(){},async read(address,iface,method,args){
+    async verifyDeployment(){},async verifyTradingFees(){},async read(address,iface,method,args){
       if(method==="registry")return [addr(20)];if(method==="usdc")return [cash.address];if(method==="isVault")return [true];
       if(method==="owner")return [context.owner];if(method==="assets")return metadata.get(args[0]);
       if(method==="tokens")return [rows.slice(0,5).map(a=>a.address)];if(method==="balanceOf")return [100n];
       if(method==="decimals")return [address===cash.address?6n:18n];if(method==="nonce")return [0n];if(method==="closed")return [false];
       throw Error(method);
-    },async quote(route,amount){assert.equal(amount,1000000n);return 10n**18n;}};
-  const planner={config:{registry:{address:addr(20)},factory:{address:addr(21)},usdc:cash.address,policy:{maxCandidatesPerOrder:3,maxSlippageBps:100}},catalog,chain,
+    },async quote(route,amount){assert.equal(amount,995000n);return 10n**18n;}};
+  const planner={config:{registry:{address:addr(20)},factory:{address:addr(21)},usdc:cash.address,feeRecipient:addr(40),policy:{maxCandidatesPerOrder:3,maxSlippageBps:100}},catalog,chain,
     async prepareBasket(body){prepared=body;return {status:"ready",owner:body.owner,vault:body.vault,transaction:{chainId:"0x2105",to:body.vault,data:"0x1234"}};}};
   const research={version:1,assets:rows.map(a=>({assetId:a.id,name:a.id,symbol:a.id,evidence:[{id:`e-${a.id}`,title:"Test-only reviewed evidence",
     summary:"Synthetic fixture, not investment research.",sourceUrl:"https://research.example.invalid/source",
@@ -52,6 +52,7 @@ test("Opus 5.5 is fixed for ordinary turns and compaction; optional tools and de
   const {default:config}=await import("../agent/agent.ts");
   assert.equal(config.model.modelId,CLAUDE_MODEL);assert.equal(config.compaction.model,config.model);
   assert.equal(config.defaultTools,false);assert.equal(config.tool,false);
+  assert.equal(config.limits.sessionUsage,false,"included renewing allowance must not be blocked by lifetime session tokens");
   assert.throws(()=>boundedOpus(new MockLanguageModelV4({modelId:"anthropic/claude-sonnet-5.5"})));
 });
 
@@ -117,6 +118,16 @@ test("agreement must bind the exact proposal; the model cannot prepare by claimi
   await assert.rejects(f.service.prepare({proposalId:saved.id},agreed,saved),error=>error.code==="AGREEMENT_REQUIRED");
   const stale=agreedGrant(f.grant,saved,{nonce:"1"});
   await assert.rejects(f.service.prepare({proposalId:saved.id},stale,saved),error=>error.code==="AGREEMENT_STALE");
+  assert.equal(f.prepared(),null);
+});
+
+test("fee disclosure is part of agreement and changed recipients require a fresh proposal",async()=>{
+  const f=fixture(),saved=await f.service.propose(f.input,f.grant);
+  assert.equal(saved.tradingFees.rateBps,50);assert.equal(saved.tradingFees.recipient,f.planner.config.feeRecipient);
+  const tampered={...saved,tradingFees:{...saved.tradingFees,rateBps:0}};
+  await assert.rejects(f.service.prepare({proposalId:saved.id},agreedGrant(f.grant,tampered),tampered),{code:"FEE_TERMS_CHANGED"});
+  f.planner.config.feeRecipient=addr(41);
+  await assert.rejects(f.service.prepare({proposalId:saved.id},agreedGrant(f.grant,saved),saved),{code:"RESEARCH_CHANGED"});
   assert.equal(f.prepared(),null);
 });
 

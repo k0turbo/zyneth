@@ -48,7 +48,7 @@ async function fixture(t) {
     asset.push(token);
   }
   const tokens = asset.slice(0, 5).map((a) => a.target);
-  const factory = await deploy("ZynethVaultFactory", admin, [registry.target]);
+  const factory = await deploy("ZynethVaultFactory", admin, [registry.target, outsider.address]);
   await tx(factory.connect(owner).createVault(tokens, 0));
   const vault = new Contract(await factory.vaultAt(owner.address, 0), artifact("ZynethPortfolioVault").abi, owner);
   const adapter = await deploy("MockSwapAdapter", admin);
@@ -163,6 +163,61 @@ test("atomic USDC purchase funds all five constituents and clears every allowanc
   assert.equal(await f.vault.invested(), true);
   assert.equal(await f.vault.nonce(), 1n);
   assert.equal(receipt.logs.filter((log) => log.topics[0] === id("SwapExecuted(address,address,address,uint256,uint256)")).length, 5);
+  assert.equal(await f.usdc.balanceOf(f.outsider.address),2n);
+});
+
+test("100 USDC inclusive buy spends exactly 100, routes 99.50 and pays 0.50 to the immutable recipient",async t=>{
+  const f=await fixture(t),amounts=[33333333n,22222222n,22222222n,11111111n,11111112n];
+  let gross=0n;
+  const trades=f.tokens.map((token,i)=>{
+    const fee=(gross+amounts[i])/200n-gross/200n;gross+=amounts[i];
+    return f.trade(f.usdc.target,token,amounts[i],amounts[i]-fee);
+  });
+  const ownerBefore=await f.usdc.balanceOf(f.owner.address),adapterBefore=await f.usdc.balanceOf(f.adapter.target);
+  await tx(f.execute(f.tokens,0,100000000n,trades));
+  assert.equal(await f.vault.TRADE_FEE_BPS(),50n);
+  assert.equal(await f.factory.feeRecipient(),f.outsider.address);assert.equal(await f.vault.feeRecipient(),f.outsider.address);
+  assert.equal(ownerBefore-await f.usdc.balanceOf(f.owner.address),100000000n);
+  assert.equal(await f.usdc.balanceOf(f.adapter.target)-adapterBefore,99500000n);
+  assert.equal(await f.usdc.balanceOf(f.outsider.address),500000n);
+  assert.equal(await f.usdc.balanceOf(f.vault.target),0n);
+  assert.equal(await f.usdc.allowance(f.vault.target,f.adapter.target),0n);
+});
+
+test("a rebalance charges actual gross sale proceeds and then the inclusive replacement buy",async t=>{
+  const f=await fixture(t);await tx(f.execute());
+  const next=[...f.tokens];next[0]=f.asset[7].target;
+  const before=await f.usdc.balanceOf(f.outsider.address),ownerBefore=await f.usdc.balanceOf(f.owner.address);
+  await tx(f.execute(next,0,0n,[f.trade(f.tokens[0],f.usdc.target,100n,100000000n,99500000n),
+    f.trade(f.usdc.target,next[0],99500000n,99002500n)],1n));
+  assert.equal(await f.usdc.balanceOf(f.outsider.address)-before,500000n+497500n);
+  assert.equal(await f.asset[7].balanceOf(f.vault.target),99002500n);
+  assert.equal(await f.usdc.balanceOf(f.vault.target),0n);
+  assert.equal(await f.usdc.balanceOf(f.owner.address),ownerBefore);
+});
+
+test("sell output floors are net of fees, donations do not count, and failed execution rolls back paid fees",async t=>{
+  const f=await fixture(t);await tx(f.execute());
+  await tx(f.usdc.mint(f.vault.target,100000000n));
+  const before=await f.usdc.balanceOf(f.outsider.address);
+  await reverts(()=>f.execute(f.tokens,0,0n,[f.trade(f.tokens[0],f.usdc.target,1n,100000000n,100000000n)],1n),"InsufficientOutput",[f.vault.interface]);
+  assert.equal(await f.usdc.balanceOf(f.outsider.address),before);
+  const failing=f.buys();failing[4]=f.trade(f.usdc.target,f.tokens[4],100n,1n,100n);
+  await reverts(()=>f.execute(f.tokens,0,500n,failing,1n),"InsufficientOutput",[f.vault.interface]);
+  assert.equal(await f.usdc.balanceOf(f.outsider.address),before);assert.equal(await f.vault.nonce(),1n);
+  assert.equal(await f.usdc.balanceOf(f.vault.target),100000000n);
+});
+
+test("split sales carry rounding and direct asset-to-asset swaps cannot bypass USDC fees",async t=>{
+  const f=await fixture(t);await tx(f.execute());
+  const before=await f.usdc.balanceOf(f.outsider.address);
+  await tx(f.execute(f.tokens,0,0n,[f.trade(f.tokens[0],f.usdc.target,1n,100n,100n),
+    f.trade(f.tokens[1],f.usdc.target,1n,100n,99n)],1n));
+  assert.equal(await f.usdc.balanceOf(f.outsider.address)-before,1n);
+  assert.equal(await f.usdc.balanceOf(f.vault.target),199n);
+  await reverts(()=>f.execute(f.tokens,0,0n,[f.trade(f.tokens[0],f.tokens[1],1n,1n)],2n),"InvalidTrade",[f.vault.interface]);
+  await tx(f.vault.withdrawToken(f.usdc.target,199n));
+  assert.equal(await f.usdc.balanceOf(f.outsider.address)-before,1n,"direct withdrawal is not another trade");
 });
 
 test("only the owner can execute, withdraw tokens, close, or recover native currency", async (t) => {
@@ -348,7 +403,7 @@ test("malicious adapter callbacks cannot close or withdraw from the vault", asyn
 test("reentrancy is blocked even when the adapter is also a smart-contract owner", async (t) => {
   const f = await fixture(t);
   const smartOwner = await deploy("ContractOwner", f.admin);
-  const vault = await deploy("ZynethPortfolioVault", f.admin, [smartOwner.target, f.registry.target, f.tokens, 0]);
+  const vault = await deploy("ZynethPortfolioVault", f.admin, [smartOwner.target, f.registry.target, f.tokens, 0, f.outsider.address]);
   await tx(f.registry.setAdapterEnabled(smartOwner.target, true));
   await tx(f.usdc.mint(vault.target, 500n));
   for (const token of f.asset.slice(0, 5)) await tx(token.mint(smartOwner.target, 1000n));
@@ -361,9 +416,11 @@ test("reentrancy is blocked even when the adapter is also a smart-contract owner
 
 test("constructor inputs reject zero owners, invalid registries, and invalid settlement tokens", async (t) => {
   const f = await fixture(t);
-  await reverts(() => deploy("ZynethPortfolioVault", f.admin, [ZeroAddress, f.registry.target, f.tokens, 0]));
-  await reverts(() => deploy("ZynethPortfolioVault", f.admin, [f.owner.address, f.outsider.address, f.tokens, 0]));
-  await reverts(() => deploy("ZynethVaultFactory", f.admin, [ZeroAddress]));
+  await reverts(() => deploy("ZynethPortfolioVault", f.admin, [ZeroAddress, f.registry.target, f.tokens, 0, f.outsider.address]));
+  await reverts(() => deploy("ZynethPortfolioVault", f.admin, [f.owner.address, f.outsider.address, f.tokens, 0, f.outsider.address]));
+  await reverts(() => deploy("ZynethVaultFactory", f.admin, [ZeroAddress, f.outsider.address]));
+  await reverts(() => deploy("ZynethVaultFactory", f.admin, [f.registry.target, ZeroAddress]));
+  await reverts(() => deploy("ZynethPortfolioVault", f.admin, [f.owner.address, f.registry.target, f.tokens, 0, ZeroAddress]));
   await reverts(() => deploy("ZynethAssetRegistry", f.admin, [f.admin.address, f.outsider.address]));
 });
 
@@ -386,7 +443,8 @@ test("deterministic randomized lifecycle preserves composition, balances, and cl
     const output = BigInt(1 + random() % 10000);
     const cash = BigInt(1 + random() % 10000);
     const style = next.includes(f.asset[5].target) || next.includes(f.asset[6].target) ? 1 : 0;
-    const trades = [f.trade(current[index], f.usdc.target, amount, cash), f.trade(f.usdc.target, next[index], cash, output)];
+    const netCash=cash-cash/200n;
+    const trades = [f.trade(current[index], f.usdc.target, amount, cash, netCash), f.trade(f.usdc.target, next[index], netCash, output)];
     await tx(f.execute(next, style, 0n, trades, BigInt(step + 1)));
     holdings.set(current[index], 0n);
     holdings.set(next[index], output);

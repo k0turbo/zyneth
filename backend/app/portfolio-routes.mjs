@@ -120,7 +120,7 @@ export function registerPortfolioRoutes(app,{store,current,portfolio,agent,pool=
       let attempted=false;
       try{
         if(!agreement)store.revokeAgreements(conversation.id);
-        store.limit("message:"+profile.id,10);store.modelQuota(profile.id);attempted=true;
+        store.limit("message:"+profile.id,10);store.chargeMessage(profile.id,conversation.id,input.id);attempted=true;
         const receipt=await agent.send({...conversation,agreement},input.text,signal);
         store.settleMessage(conversation.id,input.id,"accepted",receipt);return receipt;
       }catch(error){

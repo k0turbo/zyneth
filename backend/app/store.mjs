@@ -32,12 +32,20 @@ export class AppStore {
       CREATE TABLE IF NOT EXISTS app_transactions(hash TEXT PRIMARY KEY,profile_id TEXT NOT NULL REFERENCES app_profiles(id),review_id TEXT NOT NULL REFERENCES app_reviews(id),
         status TEXT NOT NULL,nonce TEXT,block_number INTEGER,block_hash TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS app_model_usage(profile_id TEXT NOT NULL REFERENCES app_profiles(id),day INTEGER NOT NULL,hits INTEGER NOT NULL,PRIMARY KEY(profile_id,day));
+      CREATE TABLE IF NOT EXISTS app_ai_allowances(profile_id TEXT PRIMARY KEY REFERENCES app_profiles(id),balance INTEGER NOT NULL CHECK(balance>=0),accrued_day INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS app_ai_message_debits(conversation_id TEXT NOT NULL,id TEXT NOT NULL,profile_id TEXT NOT NULL REFERENCES app_profiles(id),
+        PRIMARY KEY(conversation_id,id),FOREIGN KEY(conversation_id,id) REFERENCES app_messages(conversation_id,id));
       CREATE INDEX IF NOT EXISTS app_conversations_owner ON app_conversations(profile_id,created_at DESC);
       CREATE INDEX IF NOT EXISTS app_reviews_owner ON app_reviews(profile_id,created_at DESC);
       CREATE INDEX IF NOT EXISTS app_transactions_owner ON app_transactions(profile_id,created_at DESC);
     `);
     if(!this.db.prepare("PRAGMA table_info(app_reviews)").all().some(row=>row.name==="agreement_id"))
       this.db.exec("ALTER TABLE app_reviews ADD COLUMN agreement_id TEXT REFERENCES app_agreements(id)");
+    // Activate the included allowance for existing accounts without double-granting today's legacy usage.
+    const day=Math.floor(Date.now()/86400000);
+    this.db.prepare(`INSERT INTO app_ai_allowances SELECT p.id,MAX(0,100-COALESCE(u.hits,0)),? FROM app_profiles p
+      LEFT JOIN app_model_usage u ON u.profile_id=p.id AND u.day=? WHERE 1
+      ON CONFLICT(profile_id) DO NOTHING`).run(day,day);
   }
   close(){this.db.close();}
   atomic(fn){this.db.exec("BEGIN IMMEDIATE");try{const result=fn();this.db.exec("COMMIT");return result;}catch(error){this.db.exec("ROLLBACK");throw error;}}
@@ -49,6 +57,7 @@ export class AppStore {
       const id=randomUUID(),handle="zyneth_"+randomBytes(5).toString("hex");
       this.db.prepare("INSERT INTO app_profiles(id,privy_id,wallet,wallet_id,handle,display_name,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)")
         .run(id,identity.userId,identity.address,identity.walletId,handle,handle,now,now);
+      this.db.prepare("INSERT INTO app_ai_allowances VALUES(?,100,?)").run(id,Math.floor(now/86400000));
       this.db.prepare("INSERT INTO app_handles(handle,profile_id) VALUES(?,?)").run(handle,id);return this.profile(id);
     });
   }
@@ -104,7 +113,7 @@ export class AppStore {
     return this.atomic(()=>{
       const existing=this.db.prepare("SELECT 1 FROM app_conversations WHERE id=?").get(id);
       if(existing){const row=this.conversation(id,profileId);requireExecution(JSON.stringify(row.context)===JSON.stringify(context),"IDEMPOTENCY_CONFLICT","Conversation choices changed; use a new conversation",409);return {created:false,row};}
-      requireExecution(this.db.prepare("SELECT COUNT(*) AS n FROM app_conversations WHERE profile_id=?").get(profileId).n<100,"CONVERSATION_LIMIT","Conversation limit reached",429);
+      this.limit("conversation:"+profileId,5);
       this.db.prepare("INSERT INTO app_conversations(id,profile_id,context,initial_nonce,created_at) VALUES(?,?,?,?,?)").run(id,profileId,JSON.stringify(context),initialNonce,Date.now());
       return {created:true,row:this.conversation(id,profileId)};
     });
@@ -120,7 +129,6 @@ export class AppStore {
     return this.atomic(()=>{
       const row=this.db.prepare("SELECT * FROM app_messages WHERE conversation_id=? AND id=?").get(conversationId,id),contentHash=digest(text);
       if(row){requireExecution(row.content_hash===contentHash,"IDEMPOTENCY_CONFLICT","Message ID was reused for different text",409);return {created:false,...row,receipt:row.receipt?JSON.parse(row.receipt):null};}
-      requireExecution(this.db.prepare("SELECT COUNT(*) AS n FROM app_messages WHERE conversation_id=?").get(conversationId).n<50,"MESSAGE_LIMIT","Start a new conversation to continue",429);
       this.db.prepare("INSERT INTO app_messages VALUES(?,?,?,'sending',NULL)").run(conversationId,id,contentHash);return {created:true};
     });
   }
@@ -129,7 +137,16 @@ export class AppStore {
     requireExecution(!row||row.content_hash===digest(text),"IDEMPOTENCY_CONFLICT","Message ID was reused for different text",409);
     return row?{...row,receipt:row.receipt?JSON.parse(row.receipt):null}:null;
   }
-  releaseUnsentMessage(conversationId,id){this.db.prepare("DELETE FROM app_messages WHERE conversation_id=? AND id=? AND status='sending'").run(conversationId,id);}
+  releaseUnsentMessage(conversationId,id){
+    this.atomic(()=>{
+      const message=this.db.prepare("SELECT status FROM app_messages WHERE conversation_id=? AND id=?").get(conversationId,id);
+      if(message?.status!=="sending")return;
+      const debit=this.db.prepare("SELECT profile_id FROM app_ai_message_debits WHERE conversation_id=? AND id=?").get(conversationId,id);
+      if(debit){this.db.prepare("UPDATE app_ai_allowances SET balance=balance+1 WHERE profile_id=?").run(debit.profile_id);
+        this.db.prepare("DELETE FROM app_ai_message_debits WHERE conversation_id=? AND id=?").run(conversationId,id);}
+      this.db.prepare("DELETE FROM app_messages WHERE conversation_id=? AND id=?").run(conversationId,id);
+    });
+  }
   settleMessage(conversationId,id,status,receipt=null){this.db.prepare("UPDATE app_messages SET status=?,receipt=? WHERE conversation_id=? AND id=?").run(status,receipt?JSON.stringify(receipt):null,conversationId,id);}
   rememberCall(conversationId,id,name){this.db.prepare("INSERT INTO app_calls VALUES(?,?,?) ON CONFLICT DO NOTHING").run(conversationId,id,name);}
   callName(conversationId,id){return this.db.prepare("SELECT name FROM app_calls WHERE conversation_id=? AND id=?").get(conversationId,id)?.name;}
@@ -186,9 +203,30 @@ export class AppStore {
   transaction(hash,profileId){const row=this.findTransaction(hash,profileId);requireExecution(row,"NOT_FOUND","Transaction not found",404);return row;}
   transactions(profileId){return this.db.prepare("SELECT hash,review_id,status,block_number,created_at,updated_at FROM app_transactions WHERE profile_id=? ORDER BY created_at DESC LIMIT 30").all(profileId);}
   updateTransaction(hash,{status,nonce=null,blockNumber=null,blockHash=null}){this.db.prepare("UPDATE app_transactions SET status=?,nonce=COALESCE(?,nonce),block_number=?,block_hash=?,updated_at=? WHERE hash=?").run(status,nonce,blockNumber,blockHash,Date.now(),hash);}
-  modelQuota(profileId,max=100){
-    const day=Math.floor(Date.now()/86400000),row=this.db.prepare("INSERT INTO app_model_usage VALUES(?,?,1) ON CONFLICT(profile_id,day) DO UPDATE SET hits=hits+1 RETURNING hits").get(profileId,day);
-    requireExecution(row.hits<=max,"DAILY_LIMIT","Daily message limit reached",429);
+  accrueAiAllowance(profileId,now){
+    const row=this.db.prepare("SELECT * FROM app_ai_allowances WHERE profile_id=?").get(profileId);
+    requireExecution(row,"NOT_FOUND","Account not found",404);
+    const day=Math.max(row.accrued_day,Math.floor(now/86400000)),balance=row.balance+(day-row.accrued_day)*100;
+    requireExecution(Number.isSafeInteger(balance),"ALLOWANCE_UNAVAILABLE","AI allowance could not be verified",503);
+    this.db.prepare("UPDATE app_ai_allowances SET balance=?,accrued_day=? WHERE profile_id=?").run(balance,day,profileId);
+    return {included:true,unit:"user_messages",dailyGrant:100,remainingMessages:balance,carryover:true,
+      renewalTimezone:"UTC",nextGrantAt:new Date((day+1)*86400000).toISOString(),asOf:new Date(now).toISOString()};
+  }
+  aiAllowance(profileId,now=Date.now()){
+    return this.atomic(()=>this.accrueAiAllowance(profileId,now));
+  }
+  chargeMessage(profileId,conversationId,id,now=Date.now()){
+    return this.atomic(()=>{
+      const row=this.db.prepare(`SELECT m.status,c.profile_id FROM app_messages m JOIN app_conversations c ON c.id=m.conversation_id
+        WHERE m.conversation_id=? AND m.id=?`).get(conversationId,id);
+      requireExecution(row?.profile_id===profileId&&row.status==="sending","INVALID_MESSAGE","Message is not reserved by this account",409);
+      const allowance=this.accrueAiAllowance(profileId,now);
+      if(this.db.prepare("SELECT 1 FROM app_ai_message_debits WHERE conversation_id=? AND id=?").get(conversationId,id))return allowance;
+      requireExecution(allowance.remainingMessages>0,"AI_ALLOWANCE_EXHAUSTED","Your included AI messages are used. More are added at "+allowance.nextGrantAt,429);
+      this.db.prepare("UPDATE app_ai_allowances SET balance=balance-1 WHERE profile_id=?").run(profileId);
+      this.db.prepare("INSERT INTO app_ai_message_debits VALUES(?,?,?)").run(conversationId,id,profileId);
+      return {...allowance,remainingMessages:allowance.remainingMessages-1};
+    });
   }
   prune(now=Date.now()){
     this.db.prepare("DELETE FROM app_sessions WHERE expires_at<=?").run(now);

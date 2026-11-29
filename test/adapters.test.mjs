@@ -218,7 +218,7 @@ test("a five-asset vault buys through all three adapters and rolls back a failed
   for(let i=0;i<5;i++) {await tx(registry.registerAsset(constituents[i].target,i<3?0:1,0));await f.allow(usdc.target,constituents[i].target);}
   for(const adapter of f.adapters)await tx(registry.setAdapterEnabled(adapter.target,true));
   const basket=constituents.map(x=>x.target);
-  const vault=await deploy("ZynethPortfolioVault",f.admin,[f.user.address,registry.target,basket,0]);
+  const vault=await deploy("ZynethPortfolioVault",f.admin,[f.user.address,registry.target,basket,0,f.stranger.address]);
   await tx(usdc.connect(f.user).approve(vault.target,1000n));
   const trade=(tokenOut,index)=>({adapter:f.adapters[index].target,tokenIn:usdc.target,tokenOut,amountIn:100n,minAmountOut:100n,
     data:index===0?f.encodeV2([f.route(usdc.target,tokenOut)]):index===1?f.encodeCL([{tokenOut,tickSpacing:100}]):f.encodeV4(f.key(usdc.target,tokenOut))});

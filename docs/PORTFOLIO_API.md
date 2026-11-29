@@ -69,6 +69,7 @@ All writes use JSON, the existing application cookie and the exact configured Or
 
 | Method and route | Body/query and result |
 | --- | --- |
+| `GET /api/ai/allowance` | Own persistent included-message balance and next midnight UTC grant; no caller-supplied account ID |
 | `GET /api/vaults?cursor=0` | Up to ten factory vaults, total, next cursor and block |
 | `POST /api/me/vault` | `{"vault":"0x..."}`; verifies factory and immutable owner before selection |
 | `GET /api/wallet` | Own wallet USDC units/decimals and ETH wei at a pinned block |
@@ -114,7 +115,7 @@ Normalized event types: `user_message`, `assistant_message`, `activity`, `propos
 
 The pinned Eve SDK does not expose message idempotency keys. The application therefore persists a message-ID/content-hash claim before its single upstream send attempt. A successful repeat returns the recorded receipt; different text with the same ID is rejected. Pending or ambiguous sends return `DELIVERY_UNCERTAIN` and are never automatically re-sent. Read the transcript before explicitly sending a new message. Conversation creation has equivalent pending/uncertain handling; an ambiguous idle session is not reused, and creation sends no model message.
 
-Finite event reads check the current application session while consuming facts and before returning data. Reads use the pinned SDK's framing/cursor handling, capped event batches and bounded time. The service bounds concurrent work globally to four requests and two per account; timed-out underlying RPC work keeps its slot until it actually settles. Rate limits cap new messages at ten/minute and 100/day per profile, with 50 message attempts per conversation and 100 conversation records per profile in this initial release. Provider spend limits and live model evaluation remain operational release requirements.
+Finite event reads check the current application session while consuming facts and before returning data. Reads use the pinned SDK's framing/cursor handling, capped event batches and bounded time. The service bounds concurrent work globally to four requests and two per account; timed-out underlying RPC work keeps its slot until it actually settles. New messages are capped at ten/minute and conversation creation at five/minute. The [included AI allowance](AI_ALLOWANCE.md) adds 100 messages per UTC day with persistent carryover; it is shared across conversations. Provider spend limits and live model evaluation remain operational release requirements.
 
 A submitted hash is checked against the actual chain transaction's from, target, calldata, value and chain ID. A hash not yet visible at the RPC is `unverified`, not confirmed. Statuses include `submitted`, `included`, `confirmed`, `reverted`, `reorged`, `replaced_or_dropped` and `rejected`. A previously observed nonce consumed by another transaction produces the replacement/drop label, not a successful fill.
 

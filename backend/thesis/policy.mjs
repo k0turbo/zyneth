@@ -42,7 +42,7 @@ export const assetListSchema = z.union([z.object({assetIds:z.array(id).min(1).ma
 export const fingerprint = value => `0x${createHash("sha256").update(JSON.stringify(value)).digest("hex")}`;
 export const grantFingerprint = grant => fingerprint(grant.context);
 export const proposalTerms=proposal=>({id:proposal.id,authorization:proposal.authorization,researchId:proposal.researchId,expiresAt:proposal.expiresAt,
-  action:proposal.action,thesis:proposal.thesis,executionExplanation:proposal.executionExplanation,allocations:proposal.allocations,execution:proposal.execution});
+  action:proposal.action,thesis:proposal.thesis,executionExplanation:proposal.executionExplanation,allocations:proposal.allocations,execution:proposal.execution,tradingFees:proposal.tradingFees});
 export const proposalDigest=proposal=>fingerprint(proposalTerms(proposal));
 
 function requireSecret(secret) {

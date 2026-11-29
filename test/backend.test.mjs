@@ -15,7 +15,7 @@ const token = "test-service-token-with-more-than-32-bytes";
 const auth = {authorization: `Bearer ${token}`};
 function fixture() {
   const assets = [{id:"USDC",address:address(1)},{id:"WETH",address:"0x4200000000000000000000000000000000000006"}, ...[2,3,4,5].map(n=>({id:`asset${n}`,address:address(n)}))];
-  const config = configSchema.parse({chainId:8453, registry:deployment(20),factory:deployment(21),usdc:address(1),assets,
+  const config = configSchema.parse({chainId:8453, registry:deployment(20),factory:deployment(21),usdc:address(1),feeRecipient:address(40),assets,
     adapters:[{id:"dex",kind:"classic",deployment:deployment(22),router:deployment(23),factory:deployment(24)},
       {id:"cheap",kind:"classic",deployment:deployment(25),router:deployment(26),factory:deployment(24)}],
     routes:[...assets.slice(1).map(a=>({id:`buy-${a.id}`,adapterId:"dex",tokens:["USDC",a.id],stable:[false]})),
@@ -61,6 +61,33 @@ test("approval gating returns exact spender and amount without executable vault 
   assert.equal(result.status,"approval_required");assert.equal(result.transaction,undefined);assert.equal(f.simulations(),0);
   assert.equal(result.approval.chainId,"0x2105");assert.equal(result.approval.to,f.config.usdc);
   const approval=tokenInterface.decodeFunctionData("approve",result.approval.data);assert.equal(approval[0],f.request.vault);assert.equal(approval[1],1000n);
+});
+
+test("inclusive buy quotes use net DEX input while authorization and USDC approval retain the gross budget",async()=>{
+  const f=fixture(),quote=f.chain.quote;
+  f.chain.quote=async(route,amount,...rest)=>{
+    if(route.id!=="gas")assert.equal(amount,19900000n);
+    return quote(route,amount,...rest);
+  };
+  const plan=await f.planner.prepareBasket({...f.request,budgetUsdc:"100000000"});
+  const decoded=vaultInterface.decodeFunctionData("execute",plan.transaction.data);
+  assert.equal(decoded[2],100000000n);assert.ok(decoded[3].every(order=>order.amountIn===20000000n));
+  assert.equal(plan.tradingFees.buyFeeUsdc,"500000");assert.equal(plan.tradingFees.investedUsdc,"99500000");
+  assert.ok(plan.orders.every(order=>order.swapAmountIn==="19900000"&&order.tradingFeeUsdc==="100000"));
+  assert.equal(plan.tradingFees.policy.recipient,f.config.feeRecipient);
+});
+
+test("sell quotes and funding floors subtract the USDC fee before funding a replacement purchase",async()=>{
+  const f=fixture(),validate=f.chain.validateVault;
+  f.chain.validateVault=async(...args)=>{const state=await validate(...args);state.balances.set(f.assets[1].address.toLowerCase(),100n);return state;};
+  const original=f.chain.quote;
+  f.chain.quote=async(route,...args)=>route.id==="gas"?100000000n:original(route,...args);
+  const request={owner:f.request.owner,vault:f.request.vault,style:"safe",depositUsdc:"0",targetAssets:f.request.allocations.map(a=>a.assetId),
+    orders:[{tokenIn:"WETH",tokenOut:"USDC",amountIn:"100",minAmountOut:"99500000"},{tokenIn:"USDC",tokenOut:"asset2",amountIn:"99500000"}]};
+  const plan=await f.planner.prepare(request);
+  assert.equal(plan.orders[0].grossQuotedAmountOut,"100000000");assert.equal(plan.orders[0].quotedAmountOut,"99500000");
+  assert.equal(plan.orders[1].swapAmountIn,"99002500");assert.equal(plan.tradingFees.totalQuotedFeeUsdc,"997500");
+  await assert.rejects(f.planner.prepare({...request,orders:[request.orders[0],{...request.orders[1],amountIn:"100000000"}]}),{code:"SIMULATION_FAILED"});
 });
 
 test("strict proposal boundary rejects invented assets, extra calldata, excess slippage, and invalid weights",async()=>{

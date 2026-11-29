@@ -36,7 +36,7 @@ test("private HTTP preparation, real approval, full vault simulation and owner e
   for(let i=1;i<5;i++)constituents.push(await deploy("MockERC20",admin,[`ASSET${i}`]));
   const registry=await deploy("ZynethAssetRegistry",admin,[admin.address,cash.target]);
   for(let i=0;i<5;i++)await tx(registry.registerAsset(constituents[i].target,i<3?0:1,0));
-  const factory=await deploy("ZynethVaultFactory",admin,[registry.target]);
+  const factory=await deploy("ZynethVaultFactory",admin,[registry.target,admin.address]);
   await tx(factory.connect(owner).createVault(constituents.map(a=>a.target),0));
   const vaultAddress=await factory.vaultAt(owner.address,0),vault=new Contract(vaultAddress,artifact("ZynethPortfolioVault").abi,owner);
   const poolFactory=await deploy("MockDexFactory",admin),permit2=await deploy("MockPermit2",admin);
@@ -49,7 +49,7 @@ test("private HTTP preparation, real approval, full vault simulation and owner e
   }
   await tx(cash.mint(router.target,10n**22n));await tx(cash.mint(owner.address,1000n));
   const deployment=async c=>({address:c.target,codeHash:keccak256(await provider.getCode(c.target))});
-  const config=configSchema.parse({chainId:8453,registry:await deployment(registry),factory:await deployment(factory),usdc:cash.target,
+  const config=configSchema.parse({chainId:8453,registry:await deployment(registry),factory:await deployment(factory),usdc:cash.target,feeRecipient:admin.address,
     assets:[{id:"USDC",address:cash.target},...constituents.map((a,i)=>({id:`asset${i}`,address:a.target}))],
     adapters:[{id:"classic",kind:"classic",deployment:await deployment(adapter),router:await deployment(router),factory:await deployment(poolFactory)}],
     routes:[...constituents.map((a,i)=>({id:`buy${i}`,adapterId:"classic",tokens:["USDC",`asset${i}`],stable:[false]})),
@@ -72,10 +72,15 @@ test("private HTTP preparation, real approval, full vault simulation and owner e
   assert.equal(agentApproval.approval.data,approval.approval.data);
   await tx(owner.sendTransaction(approval.approval));assert.equal(await cash.allowance(owner.address,vaultAddress),1000n);
   const plan=await prepare();assert.equal(plan.status,"ready");assert.equal(plan.orders.length,5);assert.equal(await vault.nonce(),0n,"simulation must not mutate state");
+  assert.equal(plan.tradingFees.buyFeeUsdc,"5");assert.equal(plan.tradingFees.investedUsdc,"995");
+  const wrongConfig={...config,feeRecipient:owner.address};
+  await assert.rejects(new ExecutionPlanner(wrongConfig,new BaseRpcChain(provider,wrongConfig,buildCatalog(wrongConfig))).prepareBasket(body),{code:"DEPLOYMENT_MISMATCH"});
   const agentPlan=await thesis.prepare({proposalId:proposed.id},agreedGrant(grant,proposed),proposed);assert.equal(agentPlan.transaction.data,plan.transaction.data);
   assert.equal(await cash.balanceOf(owner.address),1000n);assert.ok(BigInt(plan.fees.l1DataFeeUpperBoundWei)>0n);assert.ok(BigInt(plan.fees.operatorFeeWei)>0n);
+  const treasuryBefore=await cash.balanceOf(admin.address),routerBefore=await cash.balanceOf(router.target);
   const {gas,...call}=plan.transaction;await tx(owner.sendTransaction({...call,gasLimit:gas}));
   assert.equal(await vault.nonce(),1n);assert.equal(await cash.balanceOf(owner.address),0n);
+  assert.equal(await cash.balanceOf(admin.address)-treasuryBefore,5n);assert.equal(await cash.balanceOf(router.target)-routerBefore,995n);
   for(const constituent of constituents)assert.equal(await constituent.balanceOf(vaultAddress),100n);
   assert.equal(await cash.allowance(vaultAddress,adapter.target),0n);assert.equal(await cash.allowance(adapter.target,router.target),0n);
   await t.test("social account to empty vault, validated agent review, purchase receipts and creation reorg",async subtest=>{

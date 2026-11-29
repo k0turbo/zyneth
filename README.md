@@ -14,6 +14,8 @@ The [portfolio API](docs/PORTFOLIO_API.md) connects those accounts to verified v
 
 Investment actions follow the [user agreement protocol](docs/USER_AGREEMENT.md): the agent proposes thesis-driven percentages and creation/deposit/rebalance terms, the user agrees in chat, and the backend prepares exactly those terms. There is no configured starter basket or preset rebalance strategy.
 
+[Trading fees](docs/TRADING_FEES.md) are 0.5% in USDC on every buy and sell, including both rebalance sides. Buy fees are included in the authorized budget. [AI access](docs/AI_ALLOWANCE.md) includes 100 messages added daily at midnight UTC, with unused messages carrying forward across conversations and restarts.
+
 ## Contracts
 
 - `ZynethAssetRegistry`: curated token categories, risk tiers, execution-adapter permissions, and an execution pause. Administration uses two-step ownership transfer. It cannot transfer vault assets.
@@ -33,10 +35,10 @@ Risk tiers are human-curated eligibility labels, not quantitative risk measureme
 
 ## Lifecycle
 
-1. Deploy the registry with the intended administrator and the verified Base USDC address. Review and register actual token contracts and production adapters. No tokens or adapters are preconfigured by this repository.
+1. Deploy the registry with the intended administrator and the verified Base USDC address, then the factory with that registry and the reviewed immutable fee recipient. Review and register actual token contracts and production adapters. No tokens or adapters are preconfigured by this repository.
 2. The user calls `factory.createVault(tokens, style)`. The new vault has five configured constituents and no initial investment. Funding is separate from creation in this version.
 3. The user approves the exact deposit amount of USDC to their vault, then calls `execute(nextTokens, nextStyle, depositAmount, trades, expectedNonce, deadline)`.
-4. Each trade specifies an approved adapter, input/output token, exact input amount, minimum output amount, and adapter-specific data. Only settlement cash, existing constituents, and proposed constituents can be sold; outputs must be settlement cash or proposed constituents.
+4. Each trade specifies an approved adapter, input/output token, exact input amount, minimum output amount, and adapter-specific data. Every trade buys from USDC or sells into USDC. Buy input includes the protocol fee; sale minimum output is after the protocol fee.
 5. All proposed constituents must have nonzero balances at completion. Removed constituents must have zero remaining balance. Funding, swaps, metadata, and the vault nonce roll back together if any check fails. Adapter allowances are reset to zero after every successful trade.
 6. The user can rebalance or change style using another complete, owner-authorized plan. Top-ups use the same entry point.
 7. `withdrawToken(token, amount)` transfers directly to the immutable owner. Withdrawing a configured constituent or USDC permanently closes trading; assets can then be withdrawn individually. Other tokens accidentally sent to the vault can be recovered without closing it. `close()` closes trading without touching any tokens.
@@ -50,7 +52,7 @@ An execution pause, disabled asset, or disabled adapter never disables direct wi
 - Only standard, reviewed ERC20 assets are supported. Rebasing, malicious, fee-charging, ERC-7674 temporary-allowance, or otherwise unusual token behavior requires a separate compatibility assessment. Settlement deposits must arrive in full.
 - Adapter registration is a security-sensitive administration operation. Adapters must constrain router targets, selectors, pool keys/hooks, approval spenders, and output recipients, and must not delegatecall untrusted contracts. Passing the vault's balance checks does not prove an adapter or quote is economically safe.
 - Registry ownership should be a reviewed multisig in production. Disabling an existing asset prevents keeping it in a new plan but still allows its sale during replacement. A global execution pause blocks trades while preserving owner withdrawals.
-- Vault ownership is immutable. Wallet recovery, smart-account batching, fee collection, relayed EIP-712 authorizations, pooled shares, and share-token issuance are outside this version. Transaction authorization uses the owner's normal signed transaction, and the vault nonce rejects stale plans.
+- Vault ownership, fee recipient and the 50-bps trading rate are immutable. Wallet recovery, smart-account batching, relayed EIP-712 authorizations, pooled shares, and share-token issuance are outside this version. Transaction authorization uses the owner's normal signed transaction, and the vault nonce rejects stale plans.
 - A website access restriction does not restrict direct contract calls. Issuer token rules and pool restrictions apply independently.
 
 ## Development

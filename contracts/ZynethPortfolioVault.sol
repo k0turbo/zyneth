@@ -23,9 +23,12 @@ contract ZynethPortfolioVault is ReentrancyGuard {
     }
 
     uint256 public constant MAX_TRADES = 20;
+    uint256 public constant TRADE_FEE_BPS = 50;
+    uint256 private constant FEE_DENOMINATOR = 200; // 50 / 10000 = 1 / 200.
     address public immutable owner;
     ZynethAssetRegistry public immutable registry;
     IERC20 public immutable usdc;
+    address public immutable feeRecipient;
     ZynethAssetRegistry.InvestmentStyle public style;
     address[5] private _tokens;
     uint256 public nonce;
@@ -35,6 +38,7 @@ contract ZynethPortfolioVault is ReentrancyGuard {
     error Unauthorized();
     error InvalidOwner();
     error InvalidRegistry();
+    error InvalidFeeRecipient();
     error VaultClosed();
     error ExecutionPaused();
     error InvalidNonce();
@@ -49,6 +53,7 @@ contract ZynethPortfolioVault is ReentrancyGuard {
 
     event Executed(uint256 indexed nonce, ZynethAssetRegistry.InvestmentStyle style, address[5] tokens, uint256 depositAmount);
     event SwapExecuted(address indexed adapter, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut);
+    event TradeFeePaid(address indexed recipient, bool indexed buy, uint256 grossUsdc, uint256 feeUsdc);
     event Closed();
     event Withdrawn(address indexed token, uint256 amount);
 
@@ -61,14 +66,17 @@ contract ZynethPortfolioVault is ReentrancyGuard {
         address initialOwner,
         ZynethAssetRegistry assetRegistry,
         address[5] memory initialTokens,
-        ZynethAssetRegistry.InvestmentStyle initialStyle
+        ZynethAssetRegistry.InvestmentStyle initialStyle,
+        address tradingFeeRecipient
     ) {
         if (initialOwner == address(0)) revert InvalidOwner();
         if (address(assetRegistry).code.length == 0) revert InvalidRegistry();
+        if (tradingFeeRecipient == address(0) || tradingFeeRecipient == address(this)) revert InvalidFeeRecipient();
         assetRegistry.validateBasket(initialTokens, initialStyle);
         owner = initialOwner;
         registry = assetRegistry;
         usdc = IERC20(assetRegistry.usdc());
+        feeRecipient = tradingFeeRecipient;
         _tokens = initialTokens;
         style = initialStyle;
     }
@@ -105,6 +113,8 @@ contract ZynethPortfolioVault is ReentrancyGuard {
             if (usdc.balanceOf(address(this)) - cashBefore != depositAmount) revert UnexpectedInputAmount();
         }
 
+        // Separate buy/sell totals carry sub-micro-USDC rounding across legs in this execution.
+        uint256[2] memory grossVolumes;
         for (uint256 i; i < trades.length; ++i) {
             Trade calldata trade = trades[i];
             if (trade.tokenIn != address(usdc) && !_contains(previousTokens, trade.tokenIn)
@@ -112,7 +122,7 @@ contract ZynethPortfolioVault is ReentrancyGuard {
             if (trade.tokenOut != address(usdc) && !_contains(nextTokens, trade.tokenOut)) {
                 revert InvalidToken(trade.tokenOut);
             }
-            _swap(trade);
+            _swap(trade, grossVolumes);
         }
 
         for (uint256 i; i < 5; ++i) {
@@ -152,23 +162,56 @@ contract ZynethPortfolioVault is ReentrancyGuard {
         }
     }
 
-    function _swap(Trade calldata trade) private {
+    /// @dev Buy amountIn includes the USDC fee. Sell minAmountOut is USDC after the fee.
+    /// Fees are floor(total gross USDC / 200) on each side of this atomic execution.
+    function _swap(Trade calldata trade, uint256[2] memory grossVolumes) private {
         if (!registry.adapters(trade.adapter)) revert AdapterDisabled(trade.adapter);
         if (trade.tokenIn == trade.tokenOut || trade.amountIn == 0 || trade.minAmountOut == 0) revert InvalidTrade();
+        bool buy = trade.tokenIn == address(usdc);
+        if (buy == (trade.tokenOut == address(usdc))) revert InvalidTrade();
+        uint256 fee;
+        uint256 swapAmount = trade.amountIn;
+        uint256 swapMinimum = trade.minAmountOut;
+        if (buy) {
+            fee = (grossVolumes[0] + trade.amountIn) / FEE_DENOMINATOR - grossVolumes[0] / FEE_DENOMINATOR;
+            grossVolumes[0] += trade.amountIn;
+            swapAmount -= fee;
+            if (swapAmount == 0) revert InvalidTrade();
+        } else {
+            // Smallest gross output that guarantees the signed net minimum, including the carry.
+            swapMinimum += (trade.minAmountOut - 1 + grossVolumes[1] % FEE_DENOMINATOR) / (FEE_DENOMINATOR - 1);
+        }
+        uint256 amountOut = _adapterSwap(trade, swapAmount, swapMinimum);
+        if (!buy) {
+            fee = (grossVolumes[1] + amountOut) / FEE_DENOMINATOR - grossVolumes[1] / FEE_DENOMINATOR;
+            grossVolumes[1] += amountOut;
+            amountOut -= fee;
+        }
+        if (amountOut < trade.minAmountOut) revert InsufficientOutput();
+        if (fee != 0) {
+            uint256 beforeFee = usdc.balanceOf(address(this));
+            uint256 recipientBefore = usdc.balanceOf(feeRecipient);
+            usdc.safeTransfer(feeRecipient, fee);
+            if (beforeFee - usdc.balanceOf(address(this)) != fee
+                || usdc.balanceOf(feeRecipient) - recipientBefore != fee) revert UnexpectedInputAmount();
+        }
+        emit TradeFeePaid(feeRecipient, buy, buy ? trade.amountIn : amountOut + fee, fee);
+        emit SwapExecuted(trade.adapter, trade.tokenIn, trade.tokenOut, trade.amountIn, amountOut);
+    }
+
+    function _adapterSwap(Trade calldata trade, uint256 amountIn, uint256 minAmountOut) private returns (uint256 amountOut) {
         IERC20 input = IERC20(trade.tokenIn);
         IERC20 output = IERC20(trade.tokenOut);
         uint256 inputBefore = input.balanceOf(address(this));
         uint256 outputBefore = output.balanceOf(address(this));
-        input.forceApprove(trade.adapter, trade.amountIn);
-        IZynethSwapAdapter(trade.adapter).swap(
-            trade.tokenIn, trade.tokenOut, trade.amountIn, trade.minAmountOut, address(this), trade.data
-        );
+        input.forceApprove(trade.adapter, amountIn);
+        IZynethSwapAdapter(trade.adapter).swap(trade.tokenIn, trade.tokenOut, amountIn, minAmountOut, address(this), trade.data);
         input.forceApprove(trade.adapter, 0);
         uint256 inputAfter = input.balanceOf(address(this));
         uint256 outputAfter = output.balanceOf(address(this));
-        if (inputAfter > inputBefore || inputBefore - inputAfter != trade.amountIn) revert UnexpectedInputAmount();
-        if (outputAfter < outputBefore || outputAfter - outputBefore < trade.minAmountOut) revert InsufficientOutput();
-        emit SwapExecuted(trade.adapter, trade.tokenIn, trade.tokenOut, trade.amountIn, outputAfter - outputBefore);
+        if (inputAfter > inputBefore || inputBefore - inputAfter != amountIn) revert UnexpectedInputAmount();
+        if (outputAfter < outputBefore || outputAfter - outputBefore < minAmountOut) revert InsufficientOutput();
+        return outputAfter - outputBefore;
     }
 
     function _contains(address[5] memory basket, address token) private pure returns (bool) {

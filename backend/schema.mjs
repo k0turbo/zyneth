@@ -29,7 +29,7 @@ const route = z.object({
 }).strict();
 
 export const configSchema = z.object({
-  chainId: z.literal(8453), registry: deployed, factory: deployed, usdc: address,
+  chainId: z.literal(8453), registry: deployed, factory: deployed, usdc: address, feeRecipient: address,
   assets: z.array(z.object({id, address}).strict()).min(6).max(256),
   adapters: z.array(adapter).min(1).max(16), routes: z.array(route).min(1).max(128), gasRouteId: id,
   policy: z.object({

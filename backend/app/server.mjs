@@ -3,6 +3,7 @@ import {ExecutionError,requireExecution} from "../errors.mjs";
 import {profileSchema,emptySchema,publicProfile,privateProfile} from "./schema.mjs";
 import {visitorRegion} from "./geofence.mjs";
 import {registerPortfolioRoutes} from "./portfolio-routes.mjs";
+import {tradingFeePolicy} from "../trading-fees.mjs";
 
 const CSP="default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; frame-src https://auth.privy.io https://verify.walletconnect.com https://verify.walletconnect.org https://challenges.cloudflare.com; connect-src 'self' https://auth.privy.io https://*.rpc.privy.systems https://challenges.cloudflare.com; worker-src 'self'; manifest-src 'self'";
 export async function buildApp({store,identityVerifier,origin,allowLocalPreview=false,geoSecret,portfolio=null,agent=null,workPool}) {
@@ -40,8 +41,11 @@ export async function buildApp({store,identityVerifier,origin,allowLocalPreview=
   });
   app.get("/health",async()=>({status:"ok"}));
   app.get("/api/config",async()=>({chainId:8453,privyAppId:identityVerifier?.appId??null,privyAppClientId:identityVerifier?.appClientId??null,
+    tradingFees:portfolio?.config?tradingFeePolicy(portfolio.config):null,
+    aiAllowance:{included:true,unit:"user_messages",dailyGrant:100,carryover:true,renewalTimezone:"UTC"},
     preview:allowLocalPreview,capabilities:{profiles:true,trading:!!(portfolio&&agent),funding:false,portfolioRead:!!portfolio,transactionReviews:!!portfolio,agentConversations:!!(portfolio&&agent)}}));
   app.get("/api/session",async req=>{const profile=store.session(cookieToken(req));return {profile:profile?privateProfile(profile):null};});
+  app.get("/api/ai/allowance",async req=>({allowance:store.aiAllowance(current(req).id)}));
   app.post("/api/auth/session",async(req,reply)=>{
     emptySchema.parse(req.body);requireExecution(identityVerifier,"AUTH_UNAVAILABLE","Social sign-in is not configured",503);
     store.limit("auth:"+visitorRegion(req,{origin,allowLocalPreview,geoSecret}).ip,20);

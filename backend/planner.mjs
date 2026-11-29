@@ -2,6 +2,7 @@ import {keccak256} from "ethers";
 import {configSchema, planRequestSchema, basketRequestSchema, basketProposalSchema, splitBudget} from "./schema.mjs";
 import {ExecutionError, requireExecution} from "./errors.mjs";
 import {buildCatalog, encodeRoute, sameAddress, tokenInterface, vaultInterface, coder} from "./routes.mjs";
+import {tradingFee,netUsdc,tradingFeePolicy} from "./trading-fees.mjs";
 
 const valueString = value => value.toString();
 const styleNumber = style => style === "safe" ? 0 : 1;
@@ -34,14 +35,19 @@ export class ExecutionPlanner {
     const state = await chain.validateVault(intent, targets, context);
     const allowedInputs = new Set([...state.currentTokens, ...targets, config.usdc].map(value => value.toLowerCase()));
     const allowedOutputs = new Set([...targets, config.usdc].map(value => value.toLowerCase()));
+    let buyGross=0n;
     const orders = intent.orders.map(order => {
       const input = catalog.assets.get(order.tokenIn), output = catalog.assets.get(order.tokenOut);
       requireExecution(input && output && input !== output && allowedInputs.has(input.address.toLowerCase()) && allowedOutputs.has(output.address.toLowerCase()), "INVALID_ORDER", "Order does not match this vault and target basket");
       requireExecution(sameAddress(input.address, config.usdc) || sameAddress(output.address, config.usdc), "INVALID_ORDER", "Orders must buy from USDC or sell into USDC");
-      return {...order, input, output, amount: BigInt(order.amountIn)};
+      const amount=BigInt(order.amountIn),buy=sameAddress(input.address,config.usdc),fee=buy?tradingFee(amount,buyGross):0n;
+      if(buy)buyGross+=amount;
+      requireExecution(amount>fee,"INVALID_ORDER","A buy must leave positive USDC after its trading fee");
+      return {...order,input,output,amount,buy,buyFee:fee,swapAmount:amount-fee};
     });
     if (state.approvalRequired) {
       return {status: "approval_required", chainId: 8453, owner: intent.owner, vault: intent.vault, depositUsdc: intent.depositUsdc,
+        tradingFees:{policy:tradingFeePolicy(config),buyFeeUsdc:tradingFee(buyGross).toString()},
         approval: {chainId: "0x2105", from: intent.owner, to: config.usdc, data: tokenInterface.encodeFunctionData("approve", [intent.vault, BigInt(intent.depositUsdc)]), value: "0x0"},
         nextAction: "Approve the exact USDC deposit, then request a fresh plan. No executable vault call has been issued."};
     }
@@ -53,10 +59,8 @@ export class ExecutionPlanner {
       const quoted = [];
       for (const route of candidates) {
         try {
-          const amountOut = await chain.quote(route, order.amount, context, intent.vault);
-          const quoteMinimum = amountOut * BigInt(10000 - intent.slippageBps) / 10000n;
-          const agreedMinimum=BigInt(order.minAmountOut??"0"),minimum=quoteMinimum>agreedMinimum?quoteMinimum:agreedMinimum;
-          if (minimum > 0n && minimum<=amountOut && amountOut <= (1n << 128n) - 1n) quoted.push({route, amountOut, minimum});
+          const amountOut = await chain.quote(route, order.swapAmount, context, intent.vault);
+          if (amountOut > 0n && BigInt(order.minAmountOut??"0")<=amountOut && amountOut <= (1n << 128n) - 1n) quoted.push({route, amountOut});
         } catch (error) {
           if (error instanceof ExecutionError && ["DEPLOYMENT_MISMATCH", "RPC_UNAVAILABLE", "WRONG_CHAIN"].includes(error.code)) throw error;
           // A failed indicative route quote cannot produce an executable route.
@@ -75,21 +79,28 @@ export class ExecutionPlanner {
       simulationCount++;
       const balances = new Map(state.balances);
       balances.set(config.usdc.toLowerCase(), (balances.get(config.usdc.toLowerCase()) ?? 0n) + BigInt(intent.depositUsdc));
+      let sellGross=0n;const outputs=[],minimums=[],sellFees=[];
       const trades = orders.map((order,i) => {
         const quote = choices[i], inputKey = order.input.address.toLowerCase(), outputKey = order.output.address.toLowerCase();
+        const sellFee=order.buy?0n:tradingFee(quote.amountOut,sellGross),netOutput=quote.amountOut-sellFee;
+        if(!order.buy)sellGross+=quote.amountOut;
+        const quoteMinimum=netOutput*BigInt(10000-intent.slippageBps)/10000n,agreedMinimum=BigInt(order.minAmountOut??"0");
+        const minimum=quoteMinimum>agreedMinimum?quoteMinimum:agreedMinimum;
+        requireExecution(minimum>0n&&minimum<=netOutput,"INSUFFICIENT_QUOTE","The after-fee quote does not meet the agreed output floor");
+        outputs.push(netOutput);minimums.push(minimum);sellFees.push(sellFee);
         requireExecution((balances.get(inputKey) ?? 0n) >= order.amount, "INSUFFICIENT_PLAN_BALANCE", "An order depends on more than available balances and minimum proceeds");
         balances.set(inputKey, balances.get(inputKey) - order.amount);
-        balances.set(outputKey, (balances.get(outputKey) ?? 0n) + quote.minimum);
+        balances.set(outputKey, (balances.get(outputKey) ?? 0n) + minimum);
         return {adapter: quote.route.adapter.deployment.address, tokenIn: order.input.address, tokenOut: order.output.address,
-          amountIn: order.amount, minAmountOut: quote.minimum, data: encodeRoute(quote.route, deadline)};
+          amountIn: order.amount, minAmountOut: minimum, data: encodeRoute(quote.route, deadline)};
       });
       const data = vaultInterface.encodeFunctionData("execute", [targets, styleNumber(intent.style), BigInt(intent.depositUsdc), trades, state.nonce, deadline]);
       const fees = await chain.simulate(intent, data, context);
       const feeUsdc = (fees.totalFee * gasReferenceOutput + gasReferenceInput - 1n) / gasReferenceInput;
       // This is a quote-relative execution score, not NAV or an investment return forecast.
       const referenceValue = choices.reduce((sum, quote,i) => sum + (sameAddress(orders[i].output.address, config.usdc)
-        ? quote.amountOut : orders[i].amount * quote.amountOut / options[i][0].amountOut), 0n);
-      return {choices: [...choices], trades, data, fees, feeUsdc, score: referenceValue - feeUsdc};
+        ? outputs[i] : orders[i].swapAmount * quote.amountOut / options[i][0].amountOut), 0n);
+      return {choices:[...choices],trades,data,fees,feeUsdc,outputs,minimums,sellFees,sellGross,score:referenceValue-feeUsdc};
     };
     const attempt = async choices => {
       try { return await evaluate(choices); }
@@ -118,7 +129,12 @@ export class ExecutionPlanner {
       block: {number: context.number, hash: context.hash}, expiresAt: Number(deadline), expectedVaultNonce: valueString(state.nonce),
       depositUsdc: intent.depositUsdc, targetAssets: intent.targetAssets,
       orders: orders.map((order,i) => ({tokenIn: order.tokenIn, tokenOut: order.tokenOut, amountIn: order.amountIn,
-        quotedAmountOut: valueString(best.choices[i].amountOut), minAmountOut: valueString(best.choices[i].minimum), routeId: best.choices[i].route.id})),
+        swapAmountIn:valueString(order.swapAmount),grossQuotedAmountOut:valueString(best.choices[i].amountOut),
+        tradingFeeUsdc:valueString(order.buy?order.buyFee:best.sellFees[i]),
+        quotedAmountOut: valueString(best.outputs[i]), minAmountOut: valueString(best.minimums[i]), routeId: best.choices[i].route.id})),
+      tradingFees:{policy:tradingFeePolicy(config),buyGrossUsdc:valueString(buyGross),buyFeeUsdc:valueString(tradingFee(buyGross)),
+        investedUsdc:valueString(netUsdc(buyGross)),quotedSellGrossUsdc:valueString(best.sellGross),quotedSellFeeUsdc:valueString(tradingFee(best.sellGross)),
+        totalQuotedFeeUsdc:valueString(tradingFee(buyGross)+tradingFee(best.sellGross)),sellFeesFinalized:"on_actual_usdc_received"},
       transaction: {chainId: "0x2105", from: intent.owner, to: intent.vault, data: best.data, value: "0x0", gas: `0x${best.fees.gasLimit.toString(16)}`,
         maxFeePerGas: `0x${context.maxFeePerGas.toString(16)}`, maxPriorityFeePerGas: `0x${context.maxPriorityFeePerGas.toString(16)}`},
       fees: {gasEstimate: valueString(best.fees.estimate), gasLimit: valueString(best.fees.gasLimit), l1DataFeeUpperBoundWei: valueString(best.fees.l1Fee),

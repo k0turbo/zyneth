@@ -150,11 +150,11 @@ test("backend quotes all three protocols and prepares an executable five-asset v
   const registry=await deploy("ZynethAssetRegistry",[admin.address,config.usdc]);
   for(let i=0;i<5;i++)await tx(registry.registerAsset(constituents[i],i<3?0:1,0));
   for(const adapter of [classic,slip,v4])await tx(registry.setAdapterEnabled(adapter.target,true));
-  const factory=await deploy("ZynethVaultFactory",[registry.target]);await tx(factory.connect(owner).createVault(constituents,0));
+  const factory=await deploy("ZynethVaultFactory",[registry.target,admin.address]);await tx(factory.connect(owner).createVault(constituents,0));
   const vault=await factory.vaultAt(owner.address,0);
   console.info("Backend fork: pools seeded and vault created");
   const dep=async c=>({address:c.target,codeHash:keccak256(await provider.getCode(c.target))});
-  const executionConfig=configSchema.parse({chainId:8453,usdc:config.usdc,registry:await dep(registry),factory:await dep(factory),
+  const executionConfig=configSchema.parse({chainId:8453,usdc:config.usdc,feeRecipient:admin.address,registry:await dep(registry),factory:await dep(factory),
     assets:[{id:"USDC",address:config.usdc},...constituents.map((a,i)=>({id:`asset${i}`,address:a}))],
     adapters:[{id:"classic",kind:"classic",deployment:await dep(classic),router:config.contracts.aerodromeV2Router,factory:config.contracts.aerodromeV2Factory},
       {id:"slip",kind:"slipstream",deployment:await dep(slip),router:config.contracts.slipstreamRouter,factory:config.contracts.slipstreamFactory,quoter:config.contracts.slipstreamQuoter},
@@ -174,7 +174,9 @@ test("backend quotes all three protocols and prepares an executable five-asset v
   console.info("Backend fork: exact approval confirmed");
   const plan=await planner.prepareBasket(request);assert.equal(plan.status,"ready");assert.ok(BigInt(plan.fees.l1DataFeeUpperBoundWei)>0n);
   console.info("Backend fork: complete plan simulated");
+  const treasuryBefore=await cash.balanceOf(admin.address);
   const {gas,...call}=plan.transaction;await tx(owner.sendTransaction({...call,gasLimit:gas}));
+  assert.equal(await cash.balanceOf(admin.address)-treasuryBefore,50000n);
   for(const constituent of constituents)assert.ok(await new Contract(constituent,erc20,provider).balanceOf(vault)>0n);
   assert.equal(await new Contract(vault,["function nonce() view returns(uint256)"],provider).nonce(),1n);
 });

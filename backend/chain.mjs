@@ -1,6 +1,7 @@
 import {Interface, Transaction, getBytes, keccak256} from "ethers";
 import {ExecutionError, requireExecution} from "./errors.mjs";
 import {adapterInterface, classicHops, factoryInterface, poolIds, quoteInterfaces, registryInterface, sameAddress, slipstreamPath, tokenInterface, vaultInterface} from "./routes.mjs";
+import {TRADE_FEE_BPS} from "./trading-fees.mjs";
 
 const gasOracle = "0x420000000000000000000000000000000000000F";
 const feeInterface = new Interface(["function getL1FeeUpperBound(uint256) view returns(uint256)", "function getOperatorFee(uint256) view returns(uint256)"]);
@@ -41,6 +42,7 @@ export class BaseRpcChain {
     const config = this.config;
     await this.verifyDeployment(config.factory, context); await this.verifyDeployment(config.registry, context);
     requireExecution(sameAddress((await this.read(config.factory.address, factoryInterface, "registry", [], context))[0], config.registry.address), "DEPLOYMENT_MISMATCH", "Factory registry mismatch", 503);
+    await this.verifyTradingFees(context, intent.vault);
     requireExecution((await this.read(config.factory.address, factoryInterface, "isVault", [intent.vault], context))[0], "UNKNOWN_VAULT", "Vault is not registered with the configured factory");
     requireExecution(sameAddress((await this.read(intent.vault, vaultInterface, "owner", [], context))[0], intent.owner), "WRONG_OWNER", "Wallet does not own this vault", 403);
     requireExecution(sameAddress((await this.read(intent.vault, vaultInterface, "registry", [], context))[0], config.registry.address)
@@ -61,6 +63,14 @@ export class BaseRpcChain {
     requireExecution(ownerCash >= BigInt(intent.depositUsdc), "INSUFFICIENT_USDC", "Wallet USDC balance is below the requested deposit");
     const allowance = (await this.read(config.usdc, tokenInterface, "allowance", [intent.owner, intent.vault], context))[0];
     return {currentTokens, nonce, balances, approvalRequired: allowance < BigInt(intent.depositUsdc)};
+  }
+
+  async verifyTradingFees(context,vault=null){
+    requireExecution(sameAddress((await this.read(this.config.factory.address,factoryInterface,"feeRecipient",[],context))[0],this.config.feeRecipient),
+      "DEPLOYMENT_MISMATCH","Factory trading fee recipient mismatch",503);
+    if(vault!==null)requireExecution(sameAddress((await this.read(vault,vaultInterface,"feeRecipient",[],context))[0],this.config.feeRecipient)
+      &&(await this.read(vault,vaultInterface,"TRADE_FEE_BPS",[],context))[0]===BigInt(TRADE_FEE_BPS),
+      "DEPLOYMENT_MISMATCH","Vault trading fee configuration mismatch",503);
   }
 
   async checkRoute(route, context) {

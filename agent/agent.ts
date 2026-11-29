@@ -7,7 +7,8 @@ export default defineAgent({
   compaction:{model:opus,modelContextWindowTokens:1000000},
   defaultTools:false,
   tool:false,
-  limits:{sessionTimeoutMs:24*60*60*1000,sessionUsage:({total})=>
-    total.inputTokens-total.cacheReadTokens>=150000 || total.outputTokens>=30000 || (total.costUsd??0)>=2},
+  // Included message allowance is reserved persistently by the authenticated application.
+  // Turn/model bounds remain active; a lifetime token cap must not strand a renewing allowance.
+  limits:{sessionTimeoutMs:24*60*60*1000,sessionUsage:false},
   experimental:{workflow:{retention:0}},
 });

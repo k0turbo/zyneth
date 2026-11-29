@@ -9,6 +9,7 @@ import {projectEvent} from "../backend/app/events.mjs";
 import {internalGrant} from "../backend/app/portfolio.mjs";
 import {fingerprint,grantFingerprint,proposalInputSchema,proposalDigest} from "../backend/thesis/policy.mjs";
 import {ExecutionError} from "../backend/errors.mjs";
+import {tradingFeePolicy} from "../backend/trading-fees.mjs";
 
 const owner="0x0000000000000000000000000000000000000011",other="0x0000000000000000000000000000000000000022",vault="0x0000000000000000000000000000000000000033";
 const hash="0x"+"a".repeat(64);
@@ -17,7 +18,8 @@ function proposalFor(context){
   const proposal=proposalInputSchema.parse({action:context.vault===null?"create_vault":"deposit",executionExplanation:"Synthetic user-review fixture",
     execution:context.vault===null?null:{slippageBps:50,orders:null},thesis:"A synthetic fixture thesis",allocations:Array.from({length:5},(_,i)=>({assetId:"asset"+i,weightBps:2000,rationale:"Fixture",evidenceIds:["e"+i]}))});
   const authorization=grantFingerprint(internalGrant(context)),researchId="0x"+"b".repeat(64);
-  return {id:fingerprint({authorization,researchId,proposal}),authorization,researchId,expiresAt:Math.floor(Date.now()/1000)+300,...proposal,style:context.style,mode:context.mode,budgetUsdc:context.budgetUsdc,status:"proposal"};
+  const tradingFees=tradingFeePolicy({usdc:other,feeRecipient:owner});
+  return {id:fingerprint({authorization,researchId,proposal,tradingFees}),authorization,researchId,expiresAt:Math.floor(Date.now()/1000)+300,...proposal,tradingFees,style:context.style,mode:context.mode,budgetUsdc:context.budgetUsdc,status:"proposal"};
 }
 async function setup(t,options={}){
   const store=new AppStore(":memory:"),identityVerifier={appId:"test",appClientId:"root",verify:async token=>({userId:token,walletId:"wallet-"+token,address:token==="alice"?owner:other,sid:"sid-"+token,expiresAt:Date.now()+3600000})};
@@ -91,6 +93,21 @@ test("conversation creation and message acceptance are idempotent without repeat
   const first=await request("POST",url,message,alice.cookie),second=await request("POST",url,message,alice.cookie);
   assert.equal(first.statusCode,200,first.body);assert.deepEqual(first.json(),second.json());assert.equal(calls.send,1);
   assert.equal((await request("POST",url,{...message,text:"Different view"},alice.cookie)).statusCode,409);
+  assert.equal((await request("GET","/api/ai/allowance",undefined,alice.cookie)).json().allowance.remainingMessages,99);
+});
+
+test("included AI allowance is private, carries forward and rejects exhausted messages before upstream dispatch",async t=>{
+  const {store,request,alice,bob,calls,create}=await setup(t),{conversation}=await create();
+  assert.equal((await request("GET","/api/ai/allowance")).statusCode,401);
+  store.db.prepare("UPDATE app_ai_allowances SET balance=0 WHERE profile_id=?").run(alice.profile.id);
+  const url="/api/conversations/"+conversation.id+"/messages",body={id:randomUUID(),text:"An included prompt"};
+  const rejected=await request("POST",url,body,alice.cookie);
+  assert.equal(rejected.statusCode,429);assert.equal(rejected.json().error.code,"AI_ALLOWANCE_EXHAUSTED");assert.equal(calls.send,0);
+  assert.equal((await request("GET","/api/ai/allowance",undefined,bob.cookie)).json().allowance.remainingMessages,100);
+  store.db.prepare("UPDATE app_ai_allowances SET accrued_day=accrued_day-1 WHERE profile_id=?").run(alice.profile.id);
+  assert.equal((await request("GET","/api/ai/allowance",undefined,alice.cookie)).json().allowance.remainingMessages,100);
+  assert.equal((await request("POST",url,body,alice.cookie)).statusCode,200);assert.equal(calls.send,1);
+  assert.equal((await request("GET","/api/ai/allowance",undefined,alice.cookie)).json().allowance.remainingMessages,99);
 });
 
 test("ambiguous upstream delivery is never automatically submitted again",async t=>{
@@ -100,6 +117,7 @@ test("ambiguous upstream delivery is never automatically submitted again",async 
   const first=await request("POST",url,body,alice.cookie);
   assert.equal(first.statusCode,503);assert.ok(!first.body.includes("private-provider-URL"));
   assert.equal((await request("POST",url,body,alice.cookie)).statusCode,409);assert.equal(sends,1);
+  assert.equal((await request("GET","/api/ai/allowance",undefined,alice.cookie)).json().allowance.remainingMessages,99,"uncertain delivery keeps one reservation, never a second charge");
 });
 
 test("foreign conversations, events, cancellation, proposals, reviews and receipts all remain inaccessible",async t=>{
