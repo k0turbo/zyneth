@@ -2,9 +2,9 @@
 
 Individually owned, non-upgradeable portfolio vaults for Base. Each configured basket contains exactly five distinct assets: three crypto tokens and two tokenized stocks. USDC is settlement cash outside the basket.
 
-**Status:** contract foundation, constrained Aerodrome/Uniswap v4 adapters, and a private quote/simulation backend, with local EVM and pinned Base fork tests. Not audited or deployed. Route search is bounded to a curated catalog; global best execution is not claimed. Live AI integration and mainnet trading readiness remain future milestones.
+**Status:** contract foundation, constrained Aerodrome/Uniswap v4 adapters, a private quote/simulation backend, and a Claude Opus 5.5 conversational agent. Verification includes offline model fixtures, HTTP session isolation, local EVM execution, and pinned Base fork tests. Not audited or deployed. Credentialed model evaluation, a reviewed research feed, wallet/application integration, economic safeguards and operational review remain release gates.
 
-The [execution backend](docs/EXECUTION_BACKEND.md) prepares exact approval requests and owner-signed vault transactions after whole-plan simulation. The [AI architecture](docs/AI_ARCHITECTURE.md) describes the proposed GPT-6.2 Sol integration, grounded asset selection, and authorization boundaries. No live model calls or signing keys are present in this repository.
+The [execution backend](docs/EXECUTION_BACKEND.md) prepares exact approval requests and owner-signed vault transactions after whole-plan simulation. The [AI architecture](docs/AI_ARCHITECTURE.md) fixes every prompt and conversation summary to Claude Opus 5.5. The [agent guide](docs/THESIS_AGENT.md) covers private session grants, research input, tools and runtime setup. The agent has no signing or broadcasting tool.
 
 See the [delivery roadmap](docs/ROADMAP.md) for implementation stages and launch gates.
 
@@ -54,6 +54,8 @@ Requires Node.js 24 and npm. Dependencies and compiler are locked. The compiler 
 ```sh
 npm ci --ignore-scripts
 npm run check
+npm run build:agent
+npm run test:agent:http
 npm audit --audit-level=moderate
 ```
 

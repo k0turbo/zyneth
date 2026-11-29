@@ -9,3 +9,8 @@ coverage/
 .DS_Store
 work/
 outputs/
+.eve/
+.output/
+.nitro/
+.vercel/
+*.tsbuildinfo

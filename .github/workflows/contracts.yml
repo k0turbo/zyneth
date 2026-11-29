@@ -25,6 +25,8 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm audit --audit-level=moderate
       - run: npm run check
+      - run: npm run build:agent
+      - run: npm run test:agent:http
   fork:
     runs-on: ubuntu-latest
     timeout-minutes: 15

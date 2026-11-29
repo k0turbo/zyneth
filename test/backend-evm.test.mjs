@@ -8,6 +8,9 @@ import {BaseRpcChain} from "../backend/chain.mjs";
 import {ExecutionPlanner} from "../backend/planner.mjs";
 import {buildCatalog} from "../backend/routes.mjs";
 import {buildServer} from "../backend/server.mjs";
+import {ThesisService} from "../backend/thesis/service.mjs";
+import {parseResearch} from "../backend/thesis/research.mjs";
+import {issueAgentGrant} from "../backend/thesis/policy.mjs";
 
 let compiled,anvil;
 const weth="0x4200000000000000000000000000000000000006";
@@ -54,9 +57,20 @@ test("private HTTP preparation, real approval, full vault simulation and owner e
   const app=buildServer({planner,serviceToken});t.after(()=>app.close());
   const body={owner:owner.address,vault:vaultAddress,style:"safe",budgetUsdc:"1000",allocations:constituents.map((a,i)=>({assetId:`asset${i}`,weightBps:2000}))};
   const prepare=async()=>{const response=await app.inject({method:"POST",url:"/v1/baskets/prepare",headers:{authorization:`Bearer ${serviceToken}`},payload:body});assert.equal(response.statusCode,200,response.body);return response.json();};
+  const now=Date.now(),research=parseResearch({version:1,assets:constituents.map((a,i)=>({assetId:`asset${i}`,name:`Test asset ${i}`,symbol:`T${i}`,evidence:[{
+    id:`e${i}`,title:"Isolated EVM fixture",summary:"Synthetic test evidence, not investment research",sourceUrl:"https://example.invalid/test",
+    asOf:new Date(now-1000).toISOString(),expiresAt:new Date(now+3600000).toISOString()}]}))},planner.catalog);
+  const thesis=new ThesisService({planner,research:async()=>research});
+  const grant=JSON.parse(Buffer.from(issueAgentGrant({intentId:"00000000-0000-4000-8000-000000000001",chainId:8453,owner:owner.address,vault:vaultAddress,
+    mode:"deposit",style:"safe",budgetUsdc:"1000",slippageBps:50},"isolated-agent-grant-secret-with-32-bytes").split(".")[1],"base64url").toString("utf8"));
+  const proposed=await thesis.propose({thesis:"Synthetic test of the agent-to-vault boundary",allocations:constituents.map((a,i)=>({assetId:`asset${i}`,weightBps:2000,
+    rationale:"Synthetic fixture classification",evidenceIds:[`e${i}`]}))},grant);
+  const agentApproval=await thesis.prepare({proposalId:proposed.id},grant,proposed);assert.equal(agentApproval.status,"approval_required");
   const approval=await prepare();assert.equal(approval.status,"approval_required");assert.equal(await vault.nonce(),0n);
+  assert.equal(agentApproval.approval.data,approval.approval.data);
   await tx(owner.sendTransaction(approval.approval));assert.equal(await cash.allowance(owner.address,vaultAddress),1000n);
   const plan=await prepare();assert.equal(plan.status,"ready");assert.equal(plan.orders.length,5);assert.equal(await vault.nonce(),0n,"simulation must not mutate state");
+  const agentPlan=await thesis.prepare({proposalId:proposed.id},grant,proposed);assert.equal(agentPlan.transaction.data,plan.transaction.data);
   assert.equal(await cash.balanceOf(owner.address),1000n);assert.ok(BigInt(plan.fees.l1DataFeeUpperBoundWei)>0n);assert.ok(BigInt(plan.fees.operatorFeeWei)>0n);
   const {gas,...call}=plan.transaction;await tx(owner.sendTransaction({...call,gasLimit:gas}));
   assert.equal(await vault.nonce(),1n);assert.equal(await cash.balanceOf(owner.address),0n);
