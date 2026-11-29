@@ -9,17 +9,16 @@ const metadata=new Interface(["function decimals() view returns(uint8)","functio
 const vaultState=new Interface(["function style() view returns(uint8)","function invested() view returns(bool)"]);
 const hex=value=>"0x"+BigInt(value).toString(16);
 const sameTokens=(a,b)=>a.length===b.length&&a.every((value,i)=>sameAddress(value,b[i]));
-export function internalGrant(context){
+export function internalGrant(context,agreement=null){
   const now=Math.floor(Date.now()/1000),parsed=grantInputSchema.parse(context);
-  return {iss:GRANT_ISSUER,aud:GRANT_AUDIENCE,sub:parsed.owner.toLowerCase(),iat:now,exp:now+900,context:parsed,sessionId:null};
+  return {iss:GRANT_ISSUER,aud:GRANT_AUDIENCE,sub:parsed.owner.toLowerCase(),iat:now,exp:now+900,context:parsed,sessionId:null,agreement};
 }
 function readContext(owner,vault){return {intentId:"00000000-0000-4000-8000-000000000001",chainId:8453,owner,vault,mode:"discuss",budgetUsdc:"0",style:"safe",slippageBps:50};}
 
 /// Uses only the reviewed, read-only execution provider. No signer or broadcast API.
 export class PortfolioService {
-  constructor(thesis,{bootstrapAssets=[]}={}) {
+  constructor(thesis) {
     this.thesis=thesis;this.planner=thesis.planner;this.chain=thesis.chain;this.config=thesis.planner.config;this.catalog=thesis.catalog;
-    this.bootstrapAssets=bootstrapAssets;
   }
   async snapshot(){
     const ctx=await this.chain.snapshot();
@@ -30,7 +29,7 @@ export class PortfolioService {
     return ctx;
   }
   async requireOwner(owner,vault){return this.thesis.scope(internalGrant(readContext(owner,vault)));}
-  async nonce(owner,vault){const ctx=await this.requireOwner(owner,vault);return (await this.chain.read(vault,vaultInterface,"nonce",[],ctx))[0].toString();}
+  async nonce(owner,vault){const ctx=await this.requireOwner(owner,vault);return vault===null?null:(await this.chain.read(vault,vaultInterface,"nonce",[],ctx))[0].toString();}
   async listVaults(owner,cursor=0){
     const ctx=await this.snapshot(),count=(await this.chain.read(this.config.factory.address,factory,"vaultCount",[owner],ctx))[0];
     requireExecution(count<=BigInt(Number.MAX_SAFE_INTEGER),"RPC_UNAVAILABLE","Vault count is unsupported",503);
@@ -75,17 +74,18 @@ export class PortfolioService {
       fees:{gasLimit:fee.gasLimit.toString(),l1DataFeeUpperBoundWei:fee.l1Fee.toString(),operatorFeeWei:fee.operatorFee.toString(),feeCeilingAtQuoteBlockWei:fee.totalFee.toString()},
       block:{number:ctx.number,hash:ctx.hash},expiresAt:Math.min(ctx.timestamp+90,Math.floor(Date.now()/1000)+90)};
   }
-  async createVault(owner){
-    const ctx=await this.snapshot(),ids=this.bootstrapAssets,tokens=ids.map(id=>this.catalog.assets.get(id)?.address);
-    requireExecution(ids.length===5&&new Set(ids).size===5&&tokens.every(Boolean),"BOOTSTRAP_UNAVAILABLE","A reviewed five-asset starter basket is not configured",503);
-    await this.chain.read(this.config.registry.address,registryInterface,"validateBasket",[tokens,0],ctx);
+  async createVault(context,proposal,agreement){
+    await this.thesis.prepare({proposalId:proposal.id},internalGrant(context,agreement),proposal);
+    const {owner,style}=context,ctx=await this.snapshot(),tokens=proposal.allocations.map(row=>this.catalog.assets.get(row.assetId)?.address),styleNumber=style==="safe"?0:1;
+    await this.chain.read(this.config.registry.address,registryInterface,"validateBasket",[tokens,styleNumber],ctx);
     const count=(await this.chain.read(this.config.factory.address,factory,"vaultCount",[owner],ctx))[0];
-    const call=await this.costedCall(owner,this.config.factory.address,factory.encodeFunctionData("createVault",[tokens,0]),ctx);
-    return {kind:"create_vault",context:{owner,tokens,count:count.toString()},payload:{...call,assets:await this.assetDetails(tokens,ctx),
-      notice:"Creates an empty, individually owned vault with five configured established assets. Spends network gas only; no USDC is approved or invested."},expiresAt:call.expiresAt};
+    const call=await this.costedCall(owner,this.config.factory.address,factory.encodeFunctionData("createVault",[tokens,styleNumber]),ctx);
+    return {kind:"create_vault",context,payload:{...call,creation:{tokens,count:count.toString()},style,assets:await this.assetDetails(tokens,ctx),
+      notice:"Creates an empty vault using the agent's exact user-agreed basket and style. Spends network gas only; no USDC is invested."},expiresAt:Math.min(call.expiresAt,agreement.expiresAt)};
   }
-  async purchase(context,proposal){
-    const plan=await this.thesis.prepare({proposalId:proposal.id},internalGrant(context),proposal);
+  async purchase(context,proposal,agreement){
+    if(proposal.action==="create_vault")return this.createVault(context,proposal,agreement);
+    const plan=await this.thesis.prepare({proposalId:proposal.id},internalGrant(context,agreement),proposal);
     if(plan.status==="approval_required"){
       const ctx=await this.requireOwner(context.owner,context.vault),call=await this.costedCall(context.owner,this.config.usdc,plan.approval.data,ctx);
       const {approval,...details}=plan;
@@ -104,8 +104,8 @@ export class PortfolioService {
     requireExecution(quoted?.hash===payload.block.hash&&ctx.number-payload.block.number<=this.config.policy.maxBlockLag,"REVIEW_STALE","Quoted block changed or became stale; refresh the review",409);
     if(review.kind==="create_vault"){
       const decoded=factory.decodeFunctionData("createVault",call.data);
-      requireExecution(sameAddress(call.to,this.config.factory.address)&&sameTokens([...decoded[0]],context.tokens)&&decoded[1]===0n,"INVALID_REVIEW","Invalid vault creation call",409);
-      requireExecution((await this.chain.read(this.config.factory.address,factory,"vaultCount",[context.owner],ctx))[0]===BigInt(context.count),"REVIEW_STALE","Vault list changed; refresh the review",409);
+      requireExecution(sameAddress(call.to,this.config.factory.address)&&sameTokens([...decoded[0]],payload.creation.tokens)&&decoded[1]===BigInt(context.style==="safe"?0:1),"INVALID_REVIEW","Invalid vault creation call",409);
+      requireExecution((await this.chain.read(this.config.factory.address,factory,"vaultCount",[context.owner],ctx))[0]===BigInt(payload.creation.count),"REVIEW_STALE","Vault list changed; refresh the review",409);
     }else{
       await this.requireOwner(context.owner,context.vault);
       if(review.kind==="approve"){
@@ -157,7 +157,7 @@ export class PortfolioService {
     if(status==="confirmed"&&review.kind==="create_vault"){
       for(const log of receipt.logs){if(!sameAddress(log.address,this.config.factory.address))continue;
         let parsed;try{parsed=factory.parseLog(log);}catch{continue;}
-        if(parsed?.name==="VaultCreated"&&sameAddress(parsed.args.owner,profile.wallet)&&parsed.args.style===0n&&sameTokens([...parsed.args.tokens],review.context.tokens))vault=parsed.args.vault;
+        if(parsed?.name==="VaultCreated"&&sameAddress(parsed.args.owner,profile.wallet)&&parsed.args.style===BigInt(review.context.style==="safe"?0:1)&&sameTokens([...parsed.args.tokens],review.payload.creation.tokens))vault=parsed.args.vault;
       }
       requireExecution(vault,"INVALID_RECEIPT","Vault creation event does not match the review",409);
       await this.requireOwner(profile.wallet,vault);

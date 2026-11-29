@@ -1,6 +1,7 @@
 import {DatabaseSync} from "node:sqlite";
 import {randomBytes,randomUUID,createHash} from "node:crypto";
 import {requireExecution} from "../errors.mjs";
+import {proposalDigest} from "../thesis/policy.mjs";
 
 export const digest=value=>createHash("sha256").update(value).digest("hex");
 
@@ -23,6 +24,9 @@ export class AppStore {
         status TEXT NOT NULL,receipt TEXT,PRIMARY KEY(conversation_id,id));
       CREATE TABLE IF NOT EXISTS app_calls(conversation_id TEXT NOT NULL REFERENCES app_conversations(id),id TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(conversation_id,id));
       CREATE TABLE IF NOT EXISTS app_proposals(conversation_id TEXT NOT NULL REFERENCES app_conversations(id),id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(conversation_id,id));
+      CREATE TABLE IF NOT EXISTS app_proposal_heads(conversation_id TEXT PRIMARY KEY REFERENCES app_conversations(id),line INTEGER NOT NULL,position INTEGER NOT NULL,proposal_id TEXT NOT NULL,terms_hash TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS app_agreements(id TEXT PRIMARY KEY,profile_id TEXT NOT NULL REFERENCES app_profiles(id),conversation_id TEXT NOT NULL REFERENCES app_conversations(id),
+        proposal_id TEXT NOT NULL,terms_hash TEXT NOT NULL,nonce TEXT,expires_at INTEGER NOT NULL,approved_at INTEGER NOT NULL,revoked_at INTEGER);
       CREATE TABLE IF NOT EXISTS app_reviews(id TEXT PRIMARY KEY,profile_id TEXT NOT NULL REFERENCES app_profiles(id),conversation_id TEXT REFERENCES app_conversations(id),
         kind TEXT NOT NULL,context TEXT NOT NULL,proposal_id TEXT,payload TEXT NOT NULL,expires_at INTEGER NOT NULL,validated_at INTEGER,created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS app_transactions(hash TEXT PRIMARY KEY,profile_id TEXT NOT NULL REFERENCES app_profiles(id),review_id TEXT NOT NULL REFERENCES app_reviews(id),
@@ -32,6 +36,8 @@ export class AppStore {
       CREATE INDEX IF NOT EXISTS app_reviews_owner ON app_reviews(profile_id,created_at DESC);
       CREATE INDEX IF NOT EXISTS app_transactions_owner ON app_transactions(profile_id,created_at DESC);
     `);
+    if(!this.db.prepare("PRAGMA table_info(app_reviews)").all().some(row=>row.name==="agreement_id"))
+      this.db.exec("ALTER TABLE app_reviews ADD COLUMN agreement_id TEXT REFERENCES app_agreements(id)");
   }
   close(){this.db.close();}
   atomic(fn){this.db.exec("BEGIN IMMEDIATE");try{const result=fn();this.db.exec("COMMIT");return result;}catch(error){this.db.exec("ROLLBACK");throw error;}}
@@ -105,6 +111,11 @@ export class AppStore {
   }
   bindConversation(id,sessionId){this.db.prepare("UPDATE app_conversations SET session_id=?,status='ready' WHERE id=? AND status='preparing'").run(sessionId,id);}
   uncertainConversation(id){this.db.prepare("UPDATE app_conversations SET status='uncertain' WHERE id=? AND status='preparing'").run(id);}
+  reviseIntent(id,profileId,context,nonce){
+    this.atomic(()=>{this.conversation(id,profileId);this.revokeAgreements(id);
+      this.db.prepare("UPDATE app_conversations SET context=?,initial_nonce=? WHERE id=?").run(JSON.stringify(context),nonce,id);});
+    return this.conversation(id,profileId);
+  }
   claimMessage(conversationId,id,text){
     return this.atomic(()=>{
       const row=this.db.prepare("SELECT * FROM app_messages WHERE conversation_id=? AND id=?").get(conversationId,id),contentHash=digest(text);
@@ -113,13 +124,53 @@ export class AppStore {
       this.db.prepare("INSERT INTO app_messages VALUES(?,?,?,'sending',NULL)").run(conversationId,id,contentHash);return {created:true};
     });
   }
+  existingMessage(conversationId,id,text){
+    const row=this.db.prepare("SELECT * FROM app_messages WHERE conversation_id=? AND id=?").get(conversationId,id);
+    requireExecution(!row||row.content_hash===digest(text),"IDEMPOTENCY_CONFLICT","Message ID was reused for different text",409);
+    return row?{...row,receipt:row.receipt?JSON.parse(row.receipt):null}:null;
+  }
+  releaseUnsentMessage(conversationId,id){this.db.prepare("DELETE FROM app_messages WHERE conversation_id=? AND id=? AND status='sending'").run(conversationId,id);}
   settleMessage(conversationId,id,status,receipt=null){this.db.prepare("UPDATE app_messages SET status=?,receipt=? WHERE conversation_id=? AND id=?").run(status,receipt?JSON.stringify(receipt):null,conversationId,id);}
   rememberCall(conversationId,id,name){this.db.prepare("INSERT INTO app_calls VALUES(?,?,?) ON CONFLICT DO NOTHING").run(conversationId,id,name);}
   callName(conversationId,id){return this.db.prepare("SELECT name FROM app_calls WHERE conversation_id=? AND id=?").get(conversationId,id)?.name;}
-  saveProposal(conversationId,value){this.db.prepare("INSERT INTO app_proposals VALUES(?,?,?) ON CONFLICT(conversation_id,id) DO UPDATE SET payload=excluded.payload").run(conversationId,value.id,JSON.stringify(value));}
+  saveProposal(conversationId,value,position=null){
+    this.atomic(()=>{
+      const head=this.db.prepare("SELECT * FROM app_proposal_heads WHERE conversation_id=?").get(conversationId);
+      const line=position?.line??((head?.line??-1)+1),index=position?.index??0;
+      if(head&&(line<head.line||(line===head.line&&index<=head.position)))return;
+      const termsHash=proposalDigest(value);
+      if(!head||head.terms_hash!==termsHash)this.revokeAgreements(conversationId);
+      this.db.prepare("INSERT INTO app_proposals VALUES(?,?,?) ON CONFLICT(conversation_id,id) DO UPDATE SET payload=excluded.payload").run(conversationId,value.id,JSON.stringify(value));
+      this.db.prepare("INSERT INTO app_proposal_heads VALUES(?,?,?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET line=excluded.line,position=excluded.position,proposal_id=excluded.proposal_id,terms_hash=excluded.terms_hash")
+        .run(conversationId,line,index,value.id,termsHash);
+    });
+  }
   proposal(conversationId,id){const row=this.db.prepare("SELECT payload FROM app_proposals WHERE conversation_id=? AND id=?").get(conversationId,id);requireExecution(row,"NOT_FOUND","Validated proposal not found",404);return JSON.parse(row.payload);}
-  saveReview({profileId,conversationId=null,kind,context,proposalId=null,payload,expiresAt}){
-    const id=randomUUID();this.db.prepare("INSERT INTO app_reviews VALUES(?,?,?,?,?,?,?,?,NULL,?)").run(id,profileId,conversationId,kind,JSON.stringify(context),proposalId,JSON.stringify(payload),expiresAt,Date.now());
+  requireCurrentProposal(conversationId,proposalId,termsHash){
+    const head=this.db.prepare("SELECT * FROM app_proposal_heads WHERE conversation_id=?").get(conversationId);
+    requireExecution(head?.proposal_id===proposalId&&head.terms_hash===termsHash,"PROPOSAL_SUPERSEDED","Review and agree to the current proposal",409);
+  }
+  revokeAgreements(conversationId){this.db.prepare("UPDATE app_agreements SET revoked_at=? WHERE conversation_id=? AND revoked_at IS NULL").run(Date.now(),conversationId);}
+  revokeAgreement(id,profileId,conversationId){
+    requireExecution(this.db.prepare("SELECT 1 FROM app_agreements WHERE id=? AND profile_id=? AND conversation_id=?").get(id,profileId,conversationId),"NOT_FOUND","User agreement not found",404);
+    this.db.prepare("UPDATE app_agreements SET revoked_at=COALESCE(revoked_at,?) WHERE id=?").run(Date.now(),id);
+  }
+  agree(profileId,conversationId,proposal,nonce){
+    this.requireCurrentProposal(conversationId,proposal.id,proposalDigest(proposal));
+    const id=randomUUID(),termsHash=proposalDigest(proposal);
+    this.db.prepare("INSERT INTO app_agreements VALUES(?,?,?,?,?,?,?,?,NULL)").run(id,profileId,conversationId,proposal.id,termsHash,nonce,proposal.expiresAt,Date.now());
+    return this.agreement(id,profileId,conversationId);
+  }
+  agreement(id,profileId,conversationId){
+    const row=this.db.prepare("SELECT * FROM app_agreements WHERE id=? AND profile_id=? AND conversation_id=?").get(id,profileId,conversationId);
+    requireExecution(row,"NOT_FOUND","User agreement not found",404);
+    requireExecution(row.revoked_at===null&&row.expires_at>Math.floor(Date.now()/1000),"AGREEMENT_EXPIRED","Agree to the current proposal again",409);
+    this.requireCurrentProposal(conversationId,row.proposal_id,row.terms_hash);
+    return {id:row.id,proposalId:row.proposal_id,termsHash:row.terms_hash,nonce:row.nonce,expiresAt:row.expires_at};
+  }
+  saveReview({profileId,conversationId=null,agreementId=null,kind,context,proposalId=null,payload,expiresAt}){
+    const id=randomUUID();this.db.prepare("INSERT INTO app_reviews(id,profile_id,conversation_id,kind,context,proposal_id,payload,expires_at,validated_at,created_at,agreement_id) VALUES(?,?,?,?,?,?,?,?,NULL,?,?)")
+      .run(id,profileId,conversationId,kind,JSON.stringify(context),proposalId,JSON.stringify(payload),expiresAt,Date.now(),agreementId);
     return this.review(id,profileId);
   }
   review(id,profileId){const row=this.db.prepare("SELECT * FROM app_reviews WHERE id=? AND profile_id=?").get(id,profileId);requireExecution(row,"NOT_FOUND","Review not found",404);return {...row,context:JSON.parse(row.context),payload:JSON.parse(row.payload)};}

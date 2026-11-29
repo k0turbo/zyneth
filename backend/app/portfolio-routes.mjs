@@ -1,11 +1,13 @@
 import {ExecutionError,requireExecution} from "../errors.mjs";
-import {authorizedContext,conversationSchema,cursorSchema,emptySchema,hash,messageSchema,reviewSchema,transactionSchema,uuid,vaultSelectionSchema} from "./schema.mjs";
+import {authorizedContext,conversationSchema,cursorSchema,emptySchema,hash,messageSchema,reviewSchema,transactionSchema,uuid,vaultSelectionSchema,agreementRequestSchema,intentSchema} from "./schema.mjs";
+import {randomUUID} from "node:crypto";
+import {proposalDigest,fingerprint} from "../thesis/policy.mjs";
 import {projectEvent} from "./events.mjs";
 import {WorkPool} from "./work-pool.mjs";
 import {internalGrant} from "./portfolio.mjs";
 
 const conversationView=row=>({id:row.id,context:row.context,status:row.status,createdAt:row.created_at});
-const reviewView=row=>({id:row.id,kind:row.kind,expiresAt:row.expires_at,validatedAt:row.validated_at,payload:row.payload});
+const reviewView=row=>({id:row.id,kind:row.kind,agreementId:row.agreement_id,expiresAt:row.expires_at,validatedAt:row.validated_at,payload:row.payload});
 const transactionView=row=>({hash:row.hash,reviewId:row.review_id,status:row.status,blockNumber:row.block_number,createdAt:row.created_at,updatedAt:row.updated_at});
 
 export function registerPortfolioRoutes(app,{store,current,portfolio,agent,pool=new WorkPool()}){
@@ -24,15 +26,33 @@ export function registerPortfolioRoutes(app,{store,current,portfolio,agent,pool=
     requireExecution(row.status==="ready"&&row.session_id,"CONVERSATION_UNCERTAIN","Conversation setup is incomplete; start a new conversation",409);
     return row;
   };
-  const savePurchase=async(profile,conversation,proposalId,signal)=>{
+  const currentIntent=(conversation,profileId)=>requireExecution(fingerprint(store.conversation(conversation.id,profileId).context)===fingerprint(conversation.context),
+    "INTENT_STALE","Intent changed while this request was running; refresh the conversation",409);
+  const savePurchase=async(profile,conversation,proposalId,agreementId,signal)=>{
     store.limit("purchase-review:"+profile.id,10);
-    requireExecution(await portfolio.nonce(profile.wallet,conversation.context.vault)===conversation.initial_nonce,"INTENT_STALE","Vault changed since this deposit intent was authorized; start a new conversation",409);
+    requireExecution((await portfolio.nonce(profile.wallet,conversation.context.vault)??"uncreated")===conversation.initial_nonce,"INTENT_STALE","Vault changed; authorize the next intent in this conversation",409);
     const proposal=store.proposal(conversation.id,proposalId);
-    const result=await portfolio.purchase(conversation.context,proposal);
-    requireExecution(await portfolio.nonce(profile.wallet,conversation.context.vault)===conversation.initial_nonce
-      &&(result.kind!=="execute"||result.payload.expectedVaultNonce===conversation.initial_nonce),"INTENT_STALE","Vault changed during preparation; authorize a new deposit intent",409);
+    const agreement=store.agreement(agreementId,profile.id,conversation.id);
+    requireExecution(agreement.proposalId===proposalId&&agreement.termsHash===proposalDigest(proposal),"AGREEMENT_REQUIRED","Agreement does not match these proposal terms",409);
+    const result=await portfolio.purchase(conversation.context,proposal,agreement);
+    requireExecution((await portfolio.nonce(profile.wallet,conversation.context.vault)??"uncreated")===conversation.initial_nonce
+      &&(result.kind!=="execute"||result.payload.expectedVaultNonce===conversation.initial_nonce),"INTENT_STALE","Vault changed during preparation; authorize a new intent",409);
     signal.throwIfAborted();
-    return store.saveReview({profileId:profile.id,conversationId:conversation.id,context:conversation.context,proposalId,...result});
+    currentIntent(conversation,profile.id);
+    store.agreement(agreementId,profile.id,conversation.id);
+    return store.saveReview({profileId:profile.id,conversationId:conversation.id,agreementId,context:conversation.context,proposalId,...result});
+  };
+  const validateAgreement=(profile,review)=>{
+    requireExecution(review.agreement_id&&review.conversation_id,"AGREEMENT_REQUIRED","This review requires a current user agreement",409);
+    const agreement=store.agreement(review.agreement_id,profile.id,review.conversation_id),proposal=store.proposal(review.conversation_id,review.proposal_id);
+    requireExecution(agreement.termsHash===proposalDigest(proposal),"AGREEMENT_REQUIRED","Proposal terms changed",409);
+  };
+  const bindCreation=async(profile,review,state,signal)=>{
+    if(!state.vault||!review.conversation_id)return;
+    const conversation=store.conversation(review.conversation_id,profile.id);
+    if(conversation.context.vault!==null)return;
+    const nonce=await portfolio.nonce(profile.wallet,state.vault);signal.throwIfAborted();
+    store.reviseIntent(conversation.id,profile.id,{...conversation.context,intentId:randomUUID(),vault:state.vault},nonce);
   };
   app.get("/api/vaults",async req=>owned(req,async profile=>portfolio.listVaults(profile.wallet,cursorSchema.parse(req.query).cursor)));
   app.get("/api/wallet",async req=>owned(req,async profile=>portfolio.wallet(profile.wallet)));
@@ -52,15 +72,15 @@ export function registerPortfolioRoutes(app,{store,current,portfolio,agent,pool=
     });
   });
   app.post("/api/vaults/prepare",async req=>owned(req,async(profile,signal)=>{
-    emptySchema.parse(req.body);store.limit("create-vault:"+profile.id,6);
-    const result=await portfolio.createVault(profile.wallet);signal.throwIfAborted();
-    return {review:reviewView(store.saveReview({profileId:profile.id,...result}))};
+    const {conversationId,...body}=req.body??{},input=reviewSchema.parse(body),conversation=readyConversation(uuid.parse(conversationId),profile.id);
+    requireExecution(store.proposal(conversation.id,input.proposalId).action==="create_vault","INVALID_ACTION","A user-agreed agent creation proposal is required",409);
+    return {review:reviewView(await savePurchase(profile,conversation,input.proposalId,input.agreementId,signal))};
   }));
   app.get("/api/conversations",async req=>{const profile=current(req);return {conversations:store.conversations(profile.id).map(conversationView)};});
   app.post("/api/conversations",async req=>{
     agentAvailable();return owned(req,async(profile,signal)=>{
       const input=conversationSchema.parse(req.body),context=authorizedContext(profile.wallet,input);
-      const initialNonce=await portfolio.nonce(profile.wallet,context.vault);
+      const initialNonce=await portfolio.nonce(profile.wallet,context.vault)??"uncreated";
       const claim=store.beginConversation(input.id,profile.id,context,initialNonce);
       if(!claim.created){requireExecution(claim.row.status==="ready","CONVERSATION_UNCERTAIN","Setup is pending or uncertain; do not repeat this request",409);return {conversation:conversationView(claim.row)};}
       try{
@@ -69,17 +89,42 @@ export function registerPortfolioRoutes(app,{store,current,portfolio,agent,pool=
       }catch{store.uncertainConversation(input.id);throw new ExecutionError("CONVERSATION_UNCERTAIN","Setup outcome is uncertain. Start a new conversation; no model message was sent",503);}
     });
   });
+  app.post("/api/conversations/:id/intent",async req=>owned(req,async(profile,signal)=>{
+    const conversation=readyConversation(req.params.id,profile.id),input=intentSchema.parse(req.body);
+    const context=authorizedContext(profile.wallet,{...input,id:randomUUID(),vault:conversation.context.vault});
+    const nonce=await portfolio.nonce(profile.wallet,context.vault)??"uncreated";signal.throwIfAborted();
+    return {conversation:conversationView(store.reviseIntent(conversation.id,profile.id,context,nonce))};
+  }));
+  app.post("/api/conversations/:id/agreements",async req=>owned(req,async(profile,signal)=>{
+    const conversation=readyConversation(req.params.id,profile.id),input=agreementRequestSchema.parse(req.body),proposal=store.proposal(conversation.id,input.proposalId);
+    requireExecution(input.agreementDigest===proposalDigest(proposal),"AGREEMENT_TERMS_CHANGED","Agree to the exact displayed proposal",409);
+    await portfolio.thesis.checkProposal({proposalId:proposal.id},internalGrant(conversation.context),proposal);
+    const nonce=await portfolio.nonce(profile.wallet,conversation.context.vault);
+    requireExecution((nonce??"uncreated")===conversation.initial_nonce,"INTENT_STALE","Authorize the current vault state first",409);
+    signal.throwIfAborted();current(req);currentIntent(conversation,profile.id);
+    return {agreement:store.agree(profile.id,conversation.id,proposal,nonce)};
+  }));
+  app.post("/api/conversations/:id/agreements/:agreementId/revoke",async req=>{
+    const profile=current(req);emptySchema.parse(req.body);const conversation=readyConversation(req.params.id,profile.id);
+    store.revokeAgreement(uuid.parse(req.params.agreementId),profile.id,conversation.id);return {revoked:true};
+  });
   app.post("/api/conversations/:id/messages",async req=>{
     agentAvailable();return owned(req,async(profile,signal)=>{
       const conversation=readyConversation(req.params.id,profile.id),input=messageSchema.parse(req.body);
-      await portfolio.requireOwner(profile.wallet,conversation.context.vault);
+      await portfolio.requireOwner(profile.wallet,conversation.context.vault);currentIntent(conversation,profile.id);
+      const previous=store.existingMessage(conversation.id,input.id,input.text);
+      if(previous){requireExecution(previous.status==="accepted"&&previous.receipt,"DELIVERY_UNCERTAIN","Message delivery is pending or uncertain; read the conversation before resending",409);return previous.receipt;}
+      const agreement=input.agreementId?store.agreement(input.agreementId,profile.id,conversation.id):null;
       const claim=store.claimMessage(conversation.id,input.id,input.text);
       if(!claim.created){requireExecution(claim.status==="accepted"&&claim.receipt,"DELIVERY_UNCERTAIN","Message delivery is pending or uncertain. Read the conversation before sending again",409);return claim.receipt;}
+      let attempted=false;
       try{
-        store.limit("message:"+profile.id,10);store.modelQuota(profile.id);
-        const receipt=await agent.send(conversation,input.text,signal);
+        if(!agreement)store.revokeAgreements(conversation.id);
+        store.limit("message:"+profile.id,10);store.modelQuota(profile.id);attempted=true;
+        const receipt=await agent.send({...conversation,agreement},input.text,signal);
         store.settleMessage(conversation.id,input.id,"accepted",receipt);return receipt;
       }catch(error){
+        if(!attempted){store.releaseUnsentMessage(conversation.id,input.id);throw error;}
         store.settleMessage(conversation.id,input.id,"uncertain");
         if(error instanceof ExecutionError&&error.statusCode===429)throw error;
         throw new ExecutionError("DELIVERY_UNCERTAIN","Message may have been accepted. Read the conversation before sending again",503);
@@ -90,7 +135,7 @@ export function registerPortfolioRoutes(app,{store,current,portfolio,agent,pool=
     agentAvailable();return owned(req,async(profile,signal)=>{
       const conversation=readyConversation(req.params.id,profile.id),{cursor}=cursorSchema.parse(req.query),events=[];
       const nextCursor=await agent.read(conversation,cursor,event=>{
-        signal.throwIfAborted();current(req);
+        signal.throwIfAborted();current(req);currentIntent(conversation,profile.id);
         let projected;
         try{projected=projectEvent(store,conversation,event);}
         catch(error){if(error.name==="ZodError")throw new ExecutionError("INVALID_AGENT_RESPONSE","Agent output did not match the reviewed schema",503);throw error;}
@@ -110,23 +155,21 @@ export function registerPortfolioRoutes(app,{store,current,portfolio,agent,pool=
     });
   });
   app.post("/api/conversations/:id/reviews",async req=>owned(req,async(profile,signal)=>{
-    const conversation=readyConversation(req.params.id,profile.id),{proposalId}=reviewSchema.parse(req.body);
-    return {review:reviewView(await savePurchase(profile,conversation,proposalId,signal))};
+    const conversation=readyConversation(req.params.id,profile.id),{proposalId,agreementId}=reviewSchema.parse(req.body);
+    return {review:reviewView(await savePurchase(profile,conversation,proposalId,agreementId,signal))};
   }));
   app.get("/api/reviews",async req=>{const profile=current(req);return {reviews:store.reviews(profile.id).map(row=>({id:row.id,kind:row.kind,expiresAt:row.expires_at,validatedAt:row.validated_at,createdAt:row.created_at}))};});
   app.get("/api/reviews/:id",async req=>{const profile=current(req);return {review:reviewView(store.review(uuid.parse(req.params.id),profile.id))};});
   app.post("/api/reviews/:id/refresh",async req=>owned(req,async(profile,signal)=>{
     emptySchema.parse(req.body);const review=store.review(uuid.parse(req.params.id),profile.id);
-    if(review.kind==="create_vault"){
-      store.limit("create-vault:"+profile.id,6);
-      const result=await portfolio.createVault(profile.wallet);signal.throwIfAborted();return {review:reviewView(store.saveReview({profileId:profile.id,...result}))};
-    }
+    validateAgreement(profile,review);
     const conversation=readyConversation(review.conversation_id,profile.id);
-    return {review:reviewView(await savePurchase(profile,conversation,review.proposal_id,signal))};
+    return {review:reviewView(await savePurchase(profile,conversation,review.proposal_id,review.agreement_id,signal))};
   }));
   app.post("/api/reviews/:id/validate",async req=>owned(req,async(profile,signal)=>{
-    emptySchema.parse(req.body);const review=store.review(uuid.parse(req.params.id),profile.id),result=await portfolio.validate(profile,review);
-    signal.throwIfAborted();store.validateReview(review.id);return result;
+    emptySchema.parse(req.body);const review=store.review(uuid.parse(req.params.id),profile.id);validateAgreement(profile,review);
+    const result=await portfolio.validate(profile,review);
+    signal.throwIfAborted();validateAgreement(profile,review);store.validateReview(review.id);return result;
   }));
   app.get("/api/transactions",async req=>{const profile=current(req);return {transactions:store.transactions(profile.id).map(transactionView)};});
   app.post("/api/transactions",async req=>owned(req,async(profile,signal)=>{
@@ -136,6 +179,7 @@ export function registerPortfolioRoutes(app,{store,current,portfolio,agent,pool=
     requireExecution(!previous||previous.review_id===review.id,"TRANSACTION_MISMATCH","Transaction belongs to another review",409);
     const state=await portfolio.inspect(profile,review,input.hash,previous);signal.throwIfAborted();
     const row=store.track(input.hash,profile.id,review.id,state);
+    await bindCreation(profile,review,state,signal);
     if(state.vault&&!store.portfolio(profile.id))store.selectVault(profile.id,state.vault,input.hash);
     return {transaction:transactionView(row),...state};
   }));
@@ -147,6 +191,7 @@ export function registerPortfolioRoutes(app,{store,current,portfolio,agent,pool=
       state={status:"rejected"};
     }
     signal.throwIfAborted();store.updateTransaction(transactionHash,state);
+    await bindCreation(profile,review,state,signal);
     if(review.kind==="create_vault"&&["reorged","reverted","rejected"].includes(state.status))store.clearCreation(transactionHash);
     if(state.vault&&!store.portfolio(profile.id))store.selectVault(profile.id,state.vault,transactionHash);
     return {transaction:transactionView(store.transaction(transactionHash,profile.id)),...state};

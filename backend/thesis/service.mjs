@@ -2,7 +2,7 @@ import {Interface} from "ethers";
 import {requireExecution} from "../errors.mjs";
 import {registryInterface,factoryInterface,vaultInterface,tokenInterface,sameAddress} from "../routes.mjs";
 import {splitBudget} from "../schema.mjs";
-import {fingerprint,grantFingerprint,proposalInputSchema,prepareInputSchema,assetListSchema,validateGrant} from "./policy.mjs";
+import {fingerprint,grantFingerprint,proposalInputSchema,proposalDigest,prepareInputSchema,assetListSchema,validateGrant} from "./policy.mjs";
 import {freshEvidence} from "./research.mjs";
 
 const assetInterface = new Interface(["function assets(address) view returns(uint8 kind,uint8 risk,bool registered,bool enabled)"]);
@@ -20,6 +20,7 @@ export class ThesisService {
     requireExecution(sameAddress((await chain.read(config.factory.address,factoryInterface,"registry",[],context))[0],config.registry.address)
       && sameAddress((await chain.read(config.registry.address,registryInterface,"usdc",[],context))[0],config.usdc),
     "DEPLOYMENT_MISMATCH","Reviewed deployment binding changed",503);
+    if(vault===null)return context;
     requireExecution((await chain.read(config.factory.address,factoryInterface,"isVault",[vault],context))[0],"UNKNOWN_VAULT","Vault is not indexed by the reviewed factory");
     requireExecution(sameAddress((await chain.read(vault,vaultInterface,"owner",[],context))[0],owner)
       && sameAddress((await chain.read(vault,vaultInterface,"registry",[],context))[0],config.registry.address),
@@ -47,6 +48,7 @@ export class ThesisService {
 
   async portfolio(grant) {
     const context=await this.scope(grant), {vault}=grant.context;
+    if(vault===null)return {block:{number:context.number,hash:context.hash},vault:null,positions:[],nonce:null,closed:false,valuation:"not_computed"};
     const tokens=[...(await this.chain.read(vault,vaultInterface,"tokens",[],context))[0]],cash=this.catalog.cash;
     const positions=[];
     for(const address of [...tokens,cash.address]) {
@@ -59,7 +61,22 @@ export class ThesisService {
   }
 
   async market(raw,grant) {
-    const {assetIds}=assetListSchema.parse(raw);requireExecution(new Set(assetIds).size===assetIds.length,"INVALID_ASSETS","Asset IDs must be unique");
+    const request=assetListSchema.parse(raw);
+    if("orders" in request){
+      const context=await this.scope(grant),quotes=[];
+      for(const order of request.orders){
+        const input=this.catalog.assets.get(order.tokenIn),output=this.catalog.assets.get(order.tokenOut);
+        requireExecution(input&&output&&input!==output,"UNKNOWN_ASSET","Quote assets must belong to the reviewed catalog");
+        const routes=[...this.catalog.routes.values()].filter(route=>route.tokens[0]===order.tokenIn&&route.tokens.at(-1)===order.tokenOut);
+        requireExecution(routes.length<=this.planner.config.policy.maxCandidatesPerOrder,"ROUTE_POLICY","Route catalog exceeds policy",503);
+        let best=null;
+        for(const route of routes)try{const amount=await this.chain.quote(route,BigInt(order.amountIn),context,grant.context.vault??grant.context.owner);
+          if(amount>0n&&(!best||amount>best.amount))best={amount,routeId:route.id};}catch(error){if(["DEPLOYMENT_MISMATCH","WRONG_CHAIN","RPC_UNAVAILABLE"].includes(error.code))throw error;}
+        quotes.push({...order,status:best?"quoted":"unavailable",quotedAmountOut:best?.amount.toString()??null,routeId:best?.routeId??null});
+      }
+      return {block:{number:context.number,hash:context.hash,timestamp:context.timestamp},tradeQuotes:quotes,notice:"Exact-size indicative DEX quotes, not fair value or guaranteed fills. Sell proceeds must be budgeted at minimum output."};
+    }
+    const {assetIds}=request;requireExecution(new Set(assetIds).size===assetIds.length,"INVALID_ASSETS","Asset IDs must be unique");
     const universe=await this.universe(grant), approved=new Set(universe.assets.map(a=>a.assetId));
     requireExecution(assetIds.every(id=>approved.has(id)),"UNKNOWN_ASSET","Market reads require reviewed registered assets");
     const context=await this.scope(grant),results=[];
@@ -70,7 +87,7 @@ export class ThesisService {
       requireExecution(routes.length<=this.planner.config.policy.maxCandidatesPerOrder,"ROUTE_POLICY","Route catalog exceeds policy",503);
       let best=null;
       for(const route of routes) {
-        try {const output=await this.chain.quote(route,1000000n,context,grant.context.vault);if(output>0n && (!best || output>best.amount))best={amount:output,routeId:route.id};}
+        try {const output=await this.chain.quote(route,1000000n,context,grant.context.vault??grant.context.owner);if(output>0n && (!best || output>best.amount))best={amount:output,routeId:route.id};}
         catch(error){if(["DEPLOYMENT_MISMATCH","WRONG_CHAIN","RPC_UNAVAILABLE"].includes(error.code))throw error;}
       }
       const asset=this.catalog.assets.get(assetId),decimals=(await this.chain.read(asset.address,decimalsInterface,"decimals",[],context))[0];
@@ -82,6 +99,13 @@ export class ThesisService {
 
   async propose(raw,grant) {
     const proposal=proposalInputSchema.parse(raw),universe=await this.universe(grant),assets=new Map(universe.assets.map(a=>[a.assetId,a]));
+    requireExecution(proposal.action==="create_vault"?grant.context.vault===null:grant.context.vault!==null,"INVALID_ACTION","Creation requires a pre-vault conversation; trading requires an owned vault");
+    if(proposal.execution)requireExecution(proposal.execution.slippageBps<=(grant.context.slippageBps??this.planner.config.policy.maxSlippageBps)
+      &&proposal.execution.slippageBps<=this.planner.config.policy.maxSlippageBps,"SLIPPAGE_POLICY","The proposed limit exceeds the authorized or platform bound");
+    if(proposal.action==="rebalance"){
+      for(const order of proposal.execution.orders)requireExecution(this.catalog.assets.has(order.tokenIn)&&this.catalog.assets.has(order.tokenOut)&&order.tokenIn!==order.tokenOut
+        &&(order.tokenIn===this.catalog.cash.id||order.tokenOut===this.catalog.cash.id),"INVALID_ORDER","Rebalance orders must use reviewed assets and USDC settlement");
+    }
     requireExecution(new Set(proposal.allocations.map(a=>a.assetId)).size===5
       && proposal.allocations.reduce((sum,a)=>sum+a.weightBps,0)===10000,"INVALID_ALLOCATION","Five unique weights must sum to 10000 basis points");
     let crypto=0,speculative=0,expiresAt=Math.min(grant.exp,Math.floor(this.now()/1000)+300);
@@ -98,24 +122,39 @@ export class ThesisService {
     }
     requireExecution(crypto===3 && (grant.context.style==="safe"?speculative===0:speculative>0),"INVALID_BASKET","Basket must satisfy three crypto, two stocks, and the selected risk style");
     requireExecution(expiresAt>Math.floor(this.now()/1000),"EVIDENCE_EXPIRED","Evidence or authorization expired during proposal preparation",409);
-    if(grant.context.mode==="deposit")splitBudget(BigInt(grant.context.budgetUsdc),proposal.allocations);
+    if(proposal.action==="deposit"&&grant.context.mode==="deposit")splitBudget(BigInt(grant.context.budgetUsdc),proposal.allocations);
     const authorization=grantFingerprint(grant),id=fingerprint({authorization,researchId:universe.researchId,proposal});
-    return {id,authorization,researchId:universe.researchId,expiresAt,...proposal,style:grant.context.style,
+    const result={id,authorization,researchId:universe.researchId,expiresAt,...proposal,style:grant.context.style,
       mode:grant.context.mode,budgetUsdc:grant.context.budgetUsdc,status:"proposal",notice:"No funds moved. A proposal is not an execution receipt or a guarantee of investment performance."};
+    return {...result,agreementDigest:proposalDigest(result)};
   }
 
-  async prepare(raw,grant,saved) {
+  async checkProposal(raw,grant,saved){
     const {proposalId}=prepareInputSchema.parse(raw);validateGrant(grant,Math.floor(this.now()/1000));
-    requireExecution(grant.context.mode==="deposit","DISCUSSION_ONLY","This context permits discussion and proposals; authorize a deposit budget before preparing a purchase");
     requireExecution(saved?.id===proposalId && saved.authorization===grantFingerprint(grant),"PROPOSAL_SCOPE_MISMATCH","Proposal does not match the current owner, vault, style, and funding authorization",409);
     requireExecution(saved.expiresAt>Math.floor(this.now()/1000),"PROPOSAL_EXPIRED","Refresh the proposal and evidence before preparing execution",409);
-    const refreshed=await this.propose({thesis:saved.thesis,allocations:saved.allocations},grant);
+    const refreshed=await this.propose({action:saved.action,thesis:saved.thesis,executionExplanation:saved.executionExplanation,allocations:saved.allocations,execution:saved.execution},grant);
     requireExecution(refreshed.id===saved.id,"RESEARCH_CHANGED","Research changed; review a new proposal before preparation",409);
-    const plan=await this.planner.prepareBasket({owner:grant.context.owner,vault:grant.context.vault,style:grant.context.style,
-      budgetUsdc:grant.context.budgetUsdc,slippageBps:grant.context.slippageBps,ttlSeconds:90,
-      allocations:saved.allocations.map(({assetId,weightBps})=>({assetId,weightBps}))});
+    return refreshed;
+  }
+  async prepare(raw,grant,saved) {
+    await this.checkProposal(raw,grant,saved);
+    const agreement=grant.agreement,now=Math.floor(this.now()/1000);
+    requireExecution(agreement&&agreement.proposalId===saved.id&&agreement.termsHash===proposalDigest(saved)&&agreement.expiresAt>now&&agreement.expiresAt<=saved.expiresAt,
+      "AGREEMENT_REQUIRED","The user must agree to these exact proposal terms before preparation",409);
+    if(saved.action==="create_vault"){
+      requireExecution(agreement.nonce===null,"AGREEMENT_STALE","Creation agreement belongs to another vault state",409);
+      return {proposalId:saved.id,status:"creation_review_required"};
+    }
+    requireExecution(grant.context.mode===saved.action,"DISCUSSION_ONLY","Authorize this action and its funding scope before preparation");
+    const context=await this.scope(grant),nonce=((await this.chain.read(grant.context.vault,vaultInterface,"nonce",[],context))[0]).toString();
+    requireExecution(agreement.nonce===nonce,"AGREEMENT_STALE","Vault changed since the user's agreement",409);
+    const common={owner:grant.context.owner,vault:grant.context.vault,style:grant.context.style,slippageBps:saved.execution.slippageBps,ttlSeconds:90};
+    const plan=saved.action==="rebalance"?await this.planner.prepare({...common,depositUsdc:"0",targetAssets:saved.allocations.map(row=>row.assetId),orders:saved.execution.orders})
+      :await this.planner.prepareBasket({...common,budgetUsdc:grant.context.budgetUsdc,allocations:saved.allocations.map(({assetId,weightBps})=>({assetId,weightBps}))});
     validateGrant(grant,Math.floor(this.now()/1000));
     requireExecution(saved.expiresAt>Math.floor(this.now()/1000),"PROPOSAL_EXPIRED","Refresh the proposal before presenting an execution request",409);
-    return {proposalId:saved.id,...plan};
+    requireExecution(agreement.expiresAt>Math.floor(this.now()/1000),"AGREEMENT_REQUIRED","User agreement expired during preparation",409);
+    return {proposalId:saved.id,...plan,expiresAt:Math.min(plan.expiresAt??saved.expiresAt,saved.expiresAt,agreement.expiresAt)};
   }
 }

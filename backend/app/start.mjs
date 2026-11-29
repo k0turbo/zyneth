@@ -21,9 +21,7 @@ const store=new AppStore(filename);
 const identityVerifier=process.env.PRIVY_APP_ID&&process.env.PRIVY_APP_SECRET?createIdentityVerifier({
   appId:process.env.PRIVY_APP_ID,appSecret:process.env.PRIVY_APP_SECRET,appClientId:process.env.PRIVY_APP_CLIENT_ID??"root"
 }):null;
-const portfolio=process.env.ZYNETH_ENABLE_PORTFOLIO_API==="true"?new PortfolioService(await thesisRuntime(),{
-  bootstrapAssets:(process.env.ZYNETH_BOOTSTRAP_ASSETS??"").split(",").map(value=>value.trim()).filter(Boolean)
-}):null;
+const portfolio=process.env.ZYNETH_ENABLE_PORTFOLIO_API==="true"?new PortfolioService(await thesisRuntime()):null;
 const agent=portfolio&&process.env.ZYNETH_AGENT_URL?new AgentClient({url:process.env.ZYNETH_AGENT_URL,secret:process.env.ZYNETH_AGENT_AUTH_SECRET}):null;
 const app=await buildApp({store,identityVerifier,origin,allowLocalPreview:preview,geoSecret:process.env.ZYNETH_GEO_SECRET,portfolio,agent});
 await app.listen({host:"127.0.0.1",port});

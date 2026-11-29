@@ -54,8 +54,9 @@ export class ExecutionPlanner {
       for (const route of candidates) {
         try {
           const amountOut = await chain.quote(route, order.amount, context, intent.vault);
-          const minimum = amountOut * BigInt(10000 - intent.slippageBps) / 10000n;
-          if (minimum > 0n && amountOut <= (1n << 128n) - 1n) quoted.push({route, amountOut, minimum});
+          const quoteMinimum = amountOut * BigInt(10000 - intent.slippageBps) / 10000n;
+          const agreedMinimum=BigInt(order.minAmountOut??"0"),minimum=quoteMinimum>agreedMinimum?quoteMinimum:agreedMinimum;
+          if (minimum > 0n && minimum<=amountOut && amountOut <= (1n << 128n) - 1n) quoted.push({route, amountOut, minimum});
         } catch (error) {
           if (error instanceof ExecutionError && ["DEPLOYMENT_MISMATCH", "RPC_UNAVAILABLE", "WRONG_CHAIN"].includes(error.code)) throw error;
           // A failed indicative route quote cannot produce an executable route.

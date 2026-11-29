@@ -4,7 +4,7 @@ import {prepareInputSchema} from "../../backend/thesis/policy.mjs";
 import {invoke} from "../lib/invoke.js";
 import {proposal} from "../lib/state.js";
 
-export default defineTool({description:"Prepare the saved proposal using the application-authorized USDC deposit. Returns an exact approval request or fully simulated owner transaction. Discussion-only contexts cannot prepare purchases. No signing, broadcasting, or asset transfer occurs. The wallet must review the actual tool result, not assistant text.",
+export default defineTool({description:"Only after a current signed user agreement, prepare the exact saved creation, deposit or rebalance proposal. Rebalance uses explicitly agreed order quantities, never a fixed strategy. Returns a creation-review marker, exact USDC approval or simulated owner call. Cannot sign, broadcast, infer consent from prose or change the agreed terms.",
   inputSchema:prepareInputSchema,endsTurn:true,
   execute:(input,ctx)=>invoke(ctx,(service,grant)=>service.prepare(input,grant,proposal.get())),
   toModelOutput:output=>{const result=z.object({status:z.string(),proposalId:z.string()}).parse(output);return {type:"json",value:{...result,

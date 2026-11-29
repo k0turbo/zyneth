@@ -12,6 +12,8 @@ The [account API](docs/ACCOUNTS.md) supports Google/Apple identities bound to au
 
 The [portfolio API](docs/PORTFOLIO_API.md) connects those accounts to verified vault ownership, private agent conversations, empty-vault creation, immutable approval/execution reviews, live holdings and canonical receipt tracking. These integrations are disabled until a reviewed runtime is configured. Wallet signing belongs in the separate frontend; neither backend nor agent can sign or broadcast.
 
+Investment actions follow the [user agreement protocol](docs/USER_AGREEMENT.md): the agent proposes thesis-driven percentages and creation/deposit/rebalance terms, the user agrees in chat, and the backend prepares exactly those terms. There is no configured starter basket or preset rebalance strategy.
+
 ## Contracts
 
 - `ZynethAssetRegistry`: curated token categories, risk tiers, execution-adapter permissions, and an execution pause. Administration uses two-step ownership transfer. It cannot transfer vault assets.

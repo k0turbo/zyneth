@@ -10,14 +10,14 @@ export class AgentClient {
     requireExecution(parsed.pathname==="/"&&!parsed.search&&!parsed.hash&&!parsed.username&&!parsed.password&&Buffer.byteLength(secret??"")>=32,"INVALID_CONFIG","Invalid private agent configuration",503);
     this.url=parsed.origin;this.secret=secret;
   }
-  client(context,sessionId=null){return new Client({baseUrl:this.url,auth:{bearer:()=>issueAgentGrant(context,this.secret,{sessionId})},redirect:"error"});}
+  client(context,sessionId=null,agreement=null){return new Client({baseUrl:this.url,auth:{bearer:()=>issueAgentGrant(context,this.secret,{sessionId,agreement})},redirect:"error"});}
   async create(context,signal){
     const {session}=await this.client(context).sessions.create({signal});
     requireExecution(/^wrun_[A-Za-z0-9_-]{1,160}$/.test(session.id),"INVALID_AGENT_RESPONSE","Could not create conversation",503);
     return session.id;
   }
   async send(conversation,text,signal){
-    const session=this.client(conversation.context,conversation.session_id).sessions.attach(conversation.session_id);
+    const session=this.client(conversation.context,conversation.session_id,conversation.agreement??null).sessions.attach(conversation.session_id);
     const delivery=await session.send(text,{signal,turnPolicy:"queue"});
     return {accepted:true,deliveryId:delivery.deliveryId};
   }

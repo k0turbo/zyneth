@@ -13,10 +13,12 @@ export const address=z.string().transform((value,ctx)=>{try{const result=getAddr
 export const uuid=z.string().uuid();
 export const hash=z.string().regex(/^0x[0-9a-f]{64}$/);
 export const vaultSelectionSchema=z.object({vault:address}).strict();
-export const conversationSchema=z.object({id:uuid,vault:address,style:z.enum(["safe","volatile"]),mode:z.enum(["discuss","deposit"]),
-  budgetUsdc:z.string().regex(/^(0|[1-9][0-9]{0,38})$/),slippageBps:z.number().int().min(1).max(100).default(50)}).strict();
-export const messageSchema=z.object({id:uuid,text:z.string().trim().min(1).max(12000).refine(value=>Buffer.byteLength(value)<=12000)}).strict();
-export const reviewSchema=z.object({proposalId:hash}).strict();
+export const conversationSchema=z.object({id:uuid,vault:address.nullable(),style:z.enum(["safe","volatile"]),mode:z.enum(["discuss","deposit","rebalance"]),
+  budgetUsdc:z.string().regex(/^(0|[1-9][0-9]{0,38})$/),slippageBps:z.number().int().min(1).max(1000).optional()}).strict();
+export const intentSchema=conversationSchema.omit({id:true,vault:true});
+export const messageSchema=z.object({id:uuid,text:z.string().trim().min(1).max(12000).refine(value=>Buffer.byteLength(value)<=12000),agreementId:uuid.optional()}).strict();
+export const agreementRequestSchema=z.object({proposalId:hash,agreementDigest:hash}).strict();
+export const reviewSchema=z.object({proposalId:hash,agreementId:uuid}).strict();
 export const transactionSchema=z.object({reviewId:uuid,hash}).strict();
 export const cursorSchema=z.object({cursor:z.coerce.number().int().min(0).max(100000000).default(0)}).strict();
 export function authorizedContext(owner,input){return grantInputSchema.parse({intentId:input.id,chainId:8453,owner,vault:input.vault,style:input.style,mode:input.mode,budgetUsdc:input.budgetUsdc,slippageBps:input.slippageBps});}

@@ -6,6 +6,7 @@ import {generateText,ToolLoopAgent,tool,isStepCount} from "ai";
 import {MockLanguageModelV4} from "ai/test";
 import {boundedOpus} from "../agent/lib/model.mjs";
 import {CLAUDE_MODEL,issueAgentGrant,authenticateAgentRequest,sessionGrant,proposalInputSchema,prepareInputSchema} from "../backend/thesis/policy.mjs";
+import {agreedGrant} from "./helpers/agreement.mjs";
 import {parseResearch,freshEvidence} from "../backend/thesis/research.mjs";
 import {ThesisService} from "../backend/thesis/service.mjs";
 import {ExecutionError} from "../backend/errors.mjs";
@@ -35,14 +36,15 @@ function fixture() {
       if(method==="decimals")return [address===cash.address?6n:18n];if(method==="nonce")return [0n];if(method==="closed")return [false];
       throw Error(method);
     },async quote(route,amount){assert.equal(amount,1000000n);return 10n**18n;}};
-  const planner={config:{registry:{address:addr(20)},factory:{address:addr(21)},usdc:cash.address,policy:{maxCandidatesPerOrder:3}},catalog,chain,
+  const planner={config:{registry:{address:addr(20)},factory:{address:addr(21)},usdc:cash.address,policy:{maxCandidatesPerOrder:3,maxSlippageBps:100}},catalog,chain,
     async prepareBasket(body){prepared=body;return {status:"ready",owner:body.owner,vault:body.vault,transaction:{chainId:"0x2105",to:body.vault,data:"0x1234"}};}};
   const research={version:1,assets:rows.map(a=>({assetId:a.id,name:a.id,symbol:a.id,evidence:[{id:`e-${a.id}`,title:"Test-only reviewed evidence",
     summary:"Synthetic fixture, not investment research.",sourceUrl:"https://research.example.invalid/source",
     asOf:new Date(clock.value-1000).toISOString(),expiresAt:new Date(clock.value+3600000).toISOString()}]}))};
   const service=new ThesisService({planner,research:async()=>parseResearch(research,catalog),now:()=>clock.value});
   const grant=decode(issueAgentGrant(context,secret,{now:Math.floor(clock.value/1000)}));
-  const input={thesis:"Synthetic narrative for deterministic validation",allocations:rows.slice(0,5).map(a=>({assetId:a.id,weightBps:2000,rationale:"Test evidence supports this fixture",evidenceIds:[`e-${a.id}`]}))};
+  const input={action:"deposit",thesis:"Synthetic narrative for deterministic validation",executionExplanation:"Synthetic fixture decision",execution:{slippageBps:50,orders:null},
+    allocations:rows.slice(0,5).map(a=>({assetId:a.id,weightBps:2000,rationale:"Test evidence supports this fixture",evidenceIds:[`e-${a.id}`]}))};
   return {service,planner,catalog,chain,grant,input,clock,research,metadata,prepared:()=>prepared};
 }
 
@@ -103,9 +105,38 @@ test("reviewed evidence, onchain classifications and dated market reads ground t
   assert.equal(market.quotes[0].inputUsdc,"1000000");assert.equal(market.quotes[0].decimals,18);assert.equal(market.block.number,100);
   const portfolio=await f.service.portfolio(f.grant);assert.equal(portfolio.positions.length,6);assert.equal(portfolio.valuation,"not_computed");
   const saved=await f.service.propose(f.input,f.grant);assert.equal(saved.style,"safe");assert.equal(saved.budgetUsdc,context.budgetUsdc);
-  const plan=await f.service.prepare({proposalId:saved.id},f.grant,saved);assert.equal(plan.status,"ready");
+  const plan=await f.service.prepare({proposalId:saved.id},agreedGrant(f.grant,saved),saved);assert.equal(plan.status,"ready");
   assert.deepEqual(f.prepared().allocations,f.input.allocations.map(({assetId,weightBps})=>({assetId,weightBps})));
   assert.equal(f.prepared().owner,context.owner);assert.equal(f.prepared().budgetUsdc,context.budgetUsdc);
+});
+
+test("agreement must bind the exact proposal; the model cannot prepare by claiming user consent",async()=>{
+  const f=fixture(),saved=await f.service.propose(f.input,f.grant);
+  await assert.rejects(f.service.prepare({proposalId:saved.id},f.grant,saved),error=>error.code==="AGREEMENT_REQUIRED");
+  const agreed=agreedGrant(f.grant,saved);agreed.agreement.termsHash="0x"+"f".repeat(64);
+  await assert.rejects(f.service.prepare({proposalId:saved.id},agreed,saved),error=>error.code==="AGREEMENT_REQUIRED");
+  const stale=agreedGrant(f.grant,saved,{nonce:"1"});
+  await assert.rejects(f.service.prepare({proposalId:saved.id},stale,saved),error=>error.code==="AGREEMENT_STALE");
+  assert.equal(f.prepared(),null);
+});
+
+test("a pre-vault user conversation proposes its own basket and creation needs agreement",async()=>{
+  const f=fixture(),grant=decode(issueAgentGrant({...context,vault:null,mode:"discuss",budgetUsdc:"0"},secret));
+  assert.deepEqual((await f.service.portfolio(grant)).positions,[]);
+  const saved=await f.service.propose({...f.input,action:"create_vault",execution:null},grant);
+  await assert.rejects(f.service.prepare({proposalId:saved.id},grant,saved),error=>error.code==="AGREEMENT_REQUIRED");
+  assert.equal((await f.service.prepare({proposalId:saved.id},agreedGrant(grant,saved),saved)).status,"creation_review_required");
+  assert.equal(f.prepared(),null,"creating a proposal cannot invest money");
+});
+
+test("explicit agreed rebalance quantities and unequal weights come from the agent proposal, never a server strategy",async()=>{
+  const f=fixture(),grant=decode(issueAgentGrant({...context,mode:"rebalance",budgetUsdc:"0"},secret));
+  const orders=[{tokenIn:"crypto1",tokenOut:"USDC",amountIn:"17",minAmountOut:"19"},{tokenIn:"USDC",tokenOut:"crypto2",amountIn:"19",minAmountOut:"23"}];
+  const input={...f.input,action:"rebalance",execution:{slippageBps:27,orders},allocations:f.input.allocations.map((row,i)=>({...row,weightBps:[3000,1000,2000,2500,1500][i]}))};
+  let requested;f.planner.prepare=async body=>{requested=body;return {status:"ready",expectedVaultNonce:"0"};};
+  const saved=await f.service.propose(input,grant);await f.service.prepare({proposalId:saved.id},agreedGrant(grant,saved),saved);
+  assert.deepEqual(requested.orders,orders);assert.equal(requested.depositUsdc,"0");assert.equal(requested.slippageBps,27);
+  assert.deepEqual(saved.allocations.map(row=>row.weightBps),[3000,1000,2000,2500,1500]);
 });
 
 test("invalid composition, invented identifiers, wrong citations, weights and authority fields are rejected",async()=>{
@@ -127,7 +158,7 @@ test("Volatile requires a speculative constituent; new purchases remain a user-a
   const input=structuredClone(f.input);input.allocations[0]={...input.allocations[0],assetId:"speculative",evidenceIds:["e-speculative"]};
   assert.equal((await f.service.propose(input,volatile)).style,"volatile");
   const discuss=decode(issueAgentGrant({...context,mode:"discuss",budgetUsdc:"0"},secret));const saved=await f.service.propose(f.input,discuss);
-  await assert.rejects(f.service.prepare({proposalId:saved.id},discuss,saved),{code:"DISCUSSION_ONLY"});
+  await assert.rejects(f.service.prepare({proposalId:saved.id},agreedGrant(discuss,saved),saved),{code:"DISCUSSION_ONLY"});
 });
 
 test("stale evidence, expired proposals, research changes and disabled registry assets fail closed",async()=>{
@@ -135,7 +166,7 @@ test("stale evidence, expired proposals, research changes and disabled registry 
     f=>{f.clock.value+=301000;},
     f=>{f.research.assets[0].evidence[0].summary="Changed reviewed evidence";},
     f=>{f.metadata.get(addr(2))[3]=false;},
-  ]){const f=fixture(),saved=await f.service.propose(f.input,f.grant);mutate(f);await assert.rejects(f.service.prepare({proposalId:saved.id},f.grant,saved));assert.equal(f.prepared(),null);}
+  ]){const f=fixture(),saved=await f.service.propose(f.input,f.grant);mutate(f);await assert.rejects(f.service.prepare({proposalId:saved.id},agreedGrant(f.grant,saved),saved));assert.equal(f.prepared(),null);}
   const f=fixture();f.research.assets[0].evidence[0].expiresAt=new Date(f.clock.value-500).toISOString();
   assert.equal(freshEvidence(f.research.assets[0],f.clock.value).length,0);
   await assert.rejects(f.service.propose(f.input,f.grant),{code:"INELIGIBLE_ASSET"});
@@ -150,8 +181,8 @@ test("saved proposals bind funding, risk style, vault and intent, and research t
     const grant=decode(issueAgentGrant({...context,...change},secret));
     await assert.rejects(f.service.prepare({proposalId:saved.id},grant,saved),{code:"PROPOSAL_SCOPE_MISMATCH"});
   }
-  await assert.rejects(f.service.prepare({proposalId:saved.id,owner:addr(40)},f.grant,saved));
-  await f.service.prepare({proposalId:saved.id},f.grant,saved);assert.equal(f.prepared().owner,context.owner);assert.equal(f.prepared().budgetUsdc,context.budgetUsdc);
+  await assert.rejects(f.service.prepare({proposalId:saved.id,owner:addr(40)},agreedGrant(f.grant,saved),saved));
+  await f.service.prepare({proposalId:saved.id},agreedGrant(f.grant,saved),saved);assert.equal(f.prepared().owner,context.owner);assert.equal(f.prepared().budgetUsdc,context.budgetUsdc);
 });
 
 test("read failures and deployment mismatches cannot become usable market data",async()=>{
@@ -165,7 +196,7 @@ test("authorization or evidence expiring during preparation prevents returning a
   for(const delay of [301000,901000]) {
     const f=fixture(),saved=await f.service.propose(f.input,f.grant),prepare=f.planner.prepareBasket;
     f.planner.prepareBasket=async body=>{const plan=await prepare(body);f.clock.value+=delay;return plan;};
-    await assert.rejects(f.service.prepare({proposalId:saved.id},f.grant,saved));
+    await assert.rejects(f.service.prepare({proposalId:saved.id},agreedGrant(f.grant,saved),saved));
   }
 });
 
@@ -180,7 +211,7 @@ test("offline SDK tool loop connects catalog, validated proposal and preparation
   const agent=new ToolLoopAgent({model:boundedOpus(fake),stopWhen:isStepCount(5),tools:{
     get_investment_universe:tool({description:"Read",inputSchema:z.object({}).strict(),execute:()=>f.service.universe(f.grant)}),
     propose_basket:tool({description:"Propose",inputSchema:proposalInputSchema,execute:async input=>{saved=await f.service.propose(input,f.grant);return saved;}}),
-    prepare_purchase:tool({description:"Prepare",inputSchema:prepareInputSchema,execute:input=>f.service.prepare(input,f.grant,saved)}),
+    prepare_purchase:tool({description:"Prepare",inputSchema:prepareInputSchema,execute:input=>f.service.prepare(input,agreedGrant(f.grant,saved),saved)}),
   }});
   const result=await agent.generate({prompt:"Propose a synthetic test basket within the authorized budget"});
   assert.match(result.text,/nothing was submitted/);assert.equal(f.prepared().budgetUsdc,context.budgetUsdc);assert.equal(calls,4);

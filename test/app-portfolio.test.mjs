@@ -7,14 +7,15 @@ import {buildApp} from "../backend/app/server.mjs";
 import {WorkPool} from "../backend/app/work-pool.mjs";
 import {projectEvent} from "../backend/app/events.mjs";
 import {internalGrant} from "../backend/app/portfolio.mjs";
-import {fingerprint,grantFingerprint,proposalInputSchema} from "../backend/thesis/policy.mjs";
+import {fingerprint,grantFingerprint,proposalInputSchema,proposalDigest} from "../backend/thesis/policy.mjs";
 import {ExecutionError} from "../backend/errors.mjs";
 
 const owner="0x0000000000000000000000000000000000000011",other="0x0000000000000000000000000000000000000022",vault="0x0000000000000000000000000000000000000033";
 const hash="0x"+"a".repeat(64);
 const event=(type,data,line)=>({type,data,meta:{position:{line,index:0},endOfLine:true}});
 function proposalFor(context){
-  const proposal=proposalInputSchema.parse({thesis:"A synthetic fixture thesis",allocations:Array.from({length:5},(_,i)=>({assetId:"asset"+i,weightBps:2000,rationale:"Fixture",evidenceIds:["e"+i]}))});
+  const proposal=proposalInputSchema.parse({action:context.vault===null?"create_vault":"deposit",executionExplanation:"Synthetic user-review fixture",
+    execution:context.vault===null?null:{slippageBps:50,orders:null},thesis:"A synthetic fixture thesis",allocations:Array.from({length:5},(_,i)=>({assetId:"asset"+i,weightBps:2000,rationale:"Fixture",evidenceIds:["e"+i]}))});
   const authorization=grantFingerprint(internalGrant(context)),researchId="0x"+"b".repeat(64);
   return {id:fingerprint({authorization,researchId,proposal}),authorization,researchId,expiresAt:Math.floor(Date.now()/1000)+300,...proposal,style:context.style,mode:context.mode,budgetUsdc:context.budgetUsdc,status:"proposal"};
 }
@@ -22,6 +23,7 @@ async function setup(t,options={}){
   const store=new AppStore(":memory:"),identityVerifier={appId:"test",appClientId:"root",verify:async token=>({userId:token,walletId:"wallet-"+token,address:token==="alice"?owner:other,sid:"sid-"+token,expiresAt:Date.now()+3600000})};
   const privateData={vault,positions:[{amount:"123"}]},calls={create:0,send:0,cancel:0};
   const portfolio={
+    thesis:{checkProposal:async(raw,grant,proposal)=>{if(proposal.expiresAt<=Math.floor(Date.now()/1000))throw new ExecutionError("PROPOSAL_EXPIRED","Expired",409);}},
     requireOwner:async(address,selected)=>{if(address!==owner||selected!==vault)throw new ExecutionError("WRONG_OWNER","Wrong vault",403);},
     nonce:async(address,selected)=>{if(address!==owner||selected!==vault)throw new ExecutionError("WRONG_OWNER","Wrong vault",403);return "0";},
     listVaults:async address=>({vaults:address===owner?[vault]:[],total:address===owner?1:0,nextCursor:null}),
@@ -63,7 +65,11 @@ async function setup(t,options={}){
     const response=await request("POST","/api/conversations",body,alice.cookie);assert.equal(response.statusCode,200,response.body);
     return {body,conversation:response.json().conversation};
   };
-  return {store,app,request,alice,bob,calls,portfolio,agent,create,privateData};
+  const agree=async(conversation,proposal)=>{
+    const response=await request("POST","/api/conversations/"+conversation.id+"/agreements",{proposalId:proposal.id,agreementDigest:proposalDigest(proposal)},alice.cookie);
+    assert.equal(response.statusCode,200,response.body);return response.json().agreement;
+  };
+  return {store,app,request,alice,bob,calls,portfolio,agent,create,agree,privateData};
 }
 
 test("verified wallet owns vault selection and context; caller ownership and model overrides are rejected",async t=>{
@@ -97,14 +103,16 @@ test("ambiguous upstream delivery is never automatically submitted again",async 
 });
 
 test("foreign conversations, events, cancellation, proposals, reviews and receipts all remain inaccessible",async t=>{
-  const {request,alice,bob,create}=await setup(t),{conversation}=await create(),base="/api/conversations/"+conversation.id;
+  const {request,alice,bob,create,agree}=await setup(t),{conversation}=await create(),base="/api/conversations/"+conversation.id;
   const events=(await request("GET",base+"/events",undefined,alice.cookie)).json().events,proposal=events.find(row=>row.type==="proposal").proposal;
-  const response=await request("POST",base+"/reviews",{proposalId:proposal.id},alice.cookie);assert.equal(response.statusCode,200,response.body);
+  const agreement=await agree(conversation,proposal);
+  const response=await request("POST",base+"/reviews",{proposalId:proposal.id,agreementId:agreement.id},alice.cookie);assert.equal(response.statusCode,200,response.body);
   const review=response.json().review;
   await request("POST","/api/reviews/"+review.id+"/validate",{},alice.cookie);
   await request("POST","/api/transactions",{reviewId:review.id,hash},alice.cookie);
   for(const [method,url,body] of [["POST",base+"/messages",{id:randomUUID(),text:"Steal"}],["GET",base+"/events"],["GET",base+"/research"],["POST",base+"/cancel",{}],
-    ["POST",base+"/reviews",{proposalId:proposal.id}],["GET","/api/reviews/"+review.id],["POST","/api/reviews/"+review.id+"/validate",{}],["GET","/api/transactions/"+hash]]){
+    ["POST",base+"/reviews",{proposalId:proposal.id,agreementId:agreement.id}],["POST",base+"/agreements",{proposalId:proposal.id,agreementDigest:proposalDigest(proposal)}],
+    ["GET","/api/reviews/"+review.id],["POST","/api/reviews/"+review.id+"/validate",{}],["GET","/api/transactions/"+hash]]){
     assert.equal((await request(method,url,body,bob.cookie)).statusCode,404,url);
     assert.equal((await request(method,url,body)).statusCode,401,url);
   }
@@ -145,16 +153,18 @@ test("private toggle is checked again after asynchronous public portfolio reads"
 });
 
 test("review expiry, discussion mode and stale proposals prevent returning an executable review",async t=>{
-  const {request,alice,store,create}=await setup(t),{conversation}=await create("discuss");
+  const {request,alice,store,create,agree}=await setup(t),{conversation}=await create("discuss");
   const proposal=proposalFor(conversation.context);store.saveProposal(conversation.id,proposal);
-  assert.equal((await request("POST","/api/conversations/"+conversation.id+"/reviews",{proposalId:proposal.id},alice.cookie)).statusCode,422);
+  const agreement=await agree(conversation,proposal);
+  assert.equal((await request("POST","/api/conversations/"+conversation.id+"/reviews",{proposalId:proposal.id,agreementId:agreement.id},alice.cookie)).statusCode,422);
   const deposit=await create(),expired=proposalFor(deposit.conversation.context);expired.expiresAt=1;store.saveProposal(deposit.conversation.id,expired);
-  assert.equal((await request("POST","/api/conversations/"+deposit.conversation.id+"/reviews",{proposalId:expired.id},alice.cookie)).statusCode,409);
+  assert.equal((await request("POST","/api/conversations/"+deposit.conversation.id+"/agreements",{proposalId:expired.id,agreementDigest:proposalDigest(expired)},alice.cookie)).statusCode,409);
 });
 
 test("unvalidated reviews cannot track transactions and mismatched transactions cannot claim a receipt",async t=>{
-  const {request,alice,portfolio}=await setup(t);
-  const prepared=await request("POST","/api/vaults/prepare",{},alice.cookie),review=prepared.json().review;
+  const {request,alice,portfolio,store,create,agree}=await setup(t),{conversation}=await create(),proposal=proposalFor(conversation.context);
+  store.saveProposal(conversation.id,proposal);const agreement=await agree(conversation,proposal);
+  const prepared=await request("POST","/api/conversations/"+conversation.id+"/reviews",{proposalId:proposal.id,agreementId:agreement.id},alice.cookie),review=prepared.json().review;
   assert.equal((await request("POST","/api/transactions",{reviewId:review.id,hash},alice.cookie)).statusCode,409);
   assert.equal((await request("POST","/api/reviews/"+review.id+"/validate",{},alice.cookie)).statusCode,200);
   portfolio.inspect=async()=>{throw new ExecutionError("TRANSACTION_MISMATCH","Mismatch",409);};
@@ -164,12 +174,13 @@ test("unvalidated reviews cannot track transactions and mismatched transactions 
 
 test("a vault nonce changing during preparation cannot turn one authorized intent into another deposit",async t=>{
   let nonce="0";
-  const {request,alice,store,create}=await setup(t,{portfolio:{
+  const {request,alice,store,create,agree}=await setup(t,{portfolio:{
     nonce:async() => nonce,
     purchase:async()=>{nonce="1";return {kind:"execute",payload:{expectedVaultNonce:"1"},expiresAt:Math.floor(Date.now()/1000)+90};}
   }});
   const {conversation}=await create(),proposal=proposalFor(conversation.context);store.saveProposal(conversation.id,proposal);
-  const response=await request("POST","/api/conversations/"+conversation.id+"/reviews",{proposalId:proposal.id},alice.cookie);
+  const agreement=await agree(conversation,proposal);
+  const response=await request("POST","/api/conversations/"+conversation.id+"/reviews",{proposalId:proposal.id,agreementId:agreement.id},alice.cookie);
   assert.equal(response.statusCode,409);assert.equal(response.json().error.code,"INTENT_STALE");
   assert.deepEqual((await request("GET","/api/reviews",undefined,alice.cookie)).json().reviews,[]);
 });
@@ -190,4 +201,58 @@ test("timed-out work retains bounded capacity until the actual underlying reques
   await assert.rejects(pending,error=>error.code==="SERVICE_TIMEOUT");
   assert.equal(pool.active,1);await assert.rejects(pool.run("bob",async()=>1),error=>error.code==="SERVICE_BUSY");
   finish();await sleep(0);assert.equal(await pool.run("bob",async()=>2),2);
+});
+
+test("a model proposal or free-text yes cannot substitute for an authenticated user's exact agreement",async t=>{
+  const {request,alice,store,create,agree}=await setup(t),{conversation}=await create(),proposal=proposalFor(conversation.context);
+  store.saveProposal(conversation.id,proposal);
+  const base="/api/conversations/"+conversation.id;
+  assert.equal((await request("POST",base+"/reviews",{proposalId:proposal.id,agreementId:randomUUID()},alice.cookie)).statusCode,404);
+  assert.equal((await request("POST",base+"/messages",{id:randomUUID(),text:"yes"},alice.cookie)).statusCode,200);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM app_agreements").get().n,0);
+  assert.equal((await request("POST",base+"/agreements",{proposalId:proposal.id,agreementDigest:"0x"+"f".repeat(64)},alice.cookie)).statusCode,409);
+  const agreement=await agree(conversation,proposal);
+  const response=await request("POST",base+"/reviews",{proposalId:proposal.id,agreementId:agreement.id},alice.cookie);
+  assert.equal(response.statusCode,200,response.body);
+});
+
+test("revised proposals invalidate old agreement while durable event replay cannot restore or revoke newer terms",async t=>{
+  const {store,create,agree,alice}=await setup(t),{conversation}=await create(),first=proposalFor(conversation.context);
+  store.saveProposal(conversation.id,first,{line:1,index:0});const firstAgreement=await agree(conversation,first);
+  const revised={...first,expiresAt:first.expiresAt+1};
+  store.saveProposal(conversation.id,revised,{line:3,index:0});
+  assert.throws(()=>store.agreement(firstAgreement.id,alice.profile.id,conversation.id),error=>error.code==="AGREEMENT_EXPIRED");
+  const nextAgreement=await agree(conversation,revised);
+  store.saveProposal(conversation.id,first,{line:1,index:0});
+  assert.equal(store.agreement(nextAgreement.id,alice.profile.id,conversation.id).termsHash,proposalDigest(revised));
+  assert.equal(store.proposal(conversation.id,first.id).expiresAt,revised.expiresAt);
+});
+
+test("new instructions and user revocation invalidate prepared reviews, while a bound approval message preserves agreement",async t=>{
+  const {request,store,alice,create,agree}=await setup(t),{conversation}=await create(),proposal=proposalFor(conversation.context),base="/api/conversations/"+conversation.id;
+  store.saveProposal(conversation.id,proposal);const agreement=await agree(conversation,proposal);
+  const review=(await request("POST",base+"/reviews",{proposalId:proposal.id,agreementId:agreement.id},alice.cookie)).json().review;
+  assert.equal((await request("POST",base+"/messages",{id:randomUUID(),text:"I agree to this displayed proposal",agreementId:agreement.id},alice.cookie)).statusCode,200);
+  assert.equal((await request("POST","/api/reviews/"+review.id+"/validate",{},alice.cookie)).statusCode,200);
+  assert.equal((await request("POST",base+"/messages",{id:randomUUID(),text:"Change the percentages"},alice.cookie)).statusCode,200);
+  assert.equal((await request("POST","/api/reviews/"+review.id+"/validate",{},alice.cookie)).statusCode,409);
+  const next=await agree(conversation,proposal);
+  assert.equal((await request("POST",base+"/agreements/"+next.id+"/revoke",{},alice.cookie)).statusCode,200);
+  assert.throws(()=>store.agreement(next.id,alice.profile.id,conversation.id),error=>error.code==="AGREEMENT_EXPIRED");
+});
+
+test("a foreign or stale agreement is rejected before any upstream message attempt",async t=>{
+  const {request,alice,calls,create}=await setup(t),{conversation}=await create();
+  const response=await request("POST","/api/conversations/"+conversation.id+"/messages",{id:randomUUID(),text:"Confirm",agreementId:randomUUID()},alice.cookie);
+  assert.equal(response.statusCode,404);assert.equal(calls.send,0);
+});
+
+test("user intent can change in the same conversation and prior agreement cannot authorize it",async t=>{
+  const {request,store,alice,create,agree}=await setup(t),{conversation}=await create(),proposal=proposalFor(conversation.context),base="/api/conversations/"+conversation.id;
+  store.saveProposal(conversation.id,proposal);const agreement=await agree(conversation,proposal);
+  const response=await request("POST",base+"/intent",{mode:"rebalance",budgetUsdc:"0",style:"volatile"},alice.cookie);
+  assert.equal(response.statusCode,200,response.body);assert.equal(response.json().conversation.id,conversation.id);
+  assert.equal(response.json().conversation.context.mode,"rebalance");assert.equal(response.json().conversation.context.style,"volatile");
+  assert.equal(store.db.prepare("SELECT session_id FROM app_conversations WHERE id=?").get(conversation.id).session_id,"wrun_1");
+  assert.throws(()=>store.agreement(agreement.id,alice.profile.id,conversation.id),error=>error.code==="AGREEMENT_EXPIRED");
 });

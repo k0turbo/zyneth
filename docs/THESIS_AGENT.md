@@ -2,7 +2,7 @@
 
 The agent uses **Claude Opus 5.5 for every prompt**, follow-up, basket revision and compaction summary. Gateway ID: `anthropic/claude-opus-5.5`. Eve reports a model-instance identity of `gateway/anthropic/claude-opus-5.5`; these identify the same configured model. The server defines no alternative model, model chooser or model fallback. Request JSON and environment variables cannot select a different model.
 
-The agent runs on Eve 1.6.0 and AI SDK 7.0.184. It interprets narratives, reads reviewed evidence and current onchain data, validates proposals, and can request preparation of a newly authorized USDC deposit. It cannot sign, submit transactions, confirm receipts, or autonomously spend. It can discuss a rebalance and propose a replacement basket, but does not size whole-portfolio sales or rebalance weights by NAV.
+The agent runs on Eve 1.6.0 and AI SDK 7.0.184. It proposes thesis-driven percentages and explained creation, deposit or explicit rebalance orders for the user's agreement. It cannot sign, submit, confirm receipts or autonomously spend. The backend has no preset investment weights or rebalance method. See [exact user agreement](USER_AGREEMENT.md) for the current protocol.
 
 ## Runtime setup
 
@@ -39,7 +39,7 @@ There is no anonymous or `localDev()` authentication path. The service expects s
 4. Only after authorizing that stored ownership association, issue a new grant with that exact `sessionId`. Never accept an arbitrary client-supplied session ID for token issuance. The agent verifies the signed binding on every message, stream, cancel, compact, clear and end route.
 5. Continue with `POST /eve/v1/session/<id>` and read the reconnectable event stream at `GET /eve/v1/session/<id>/stream`. Follow-ups need a bound grant even if the creation token remains unexpired. Refresh expiring grants only after checking the wallet session and conversation ownership again.
 
-The initial owner/vault binding remains fixed in session tools. A new user-authorized style, budget or intent requires a new signed context and a new proposal. Grants are rechecked before model calls, tool use and returning prepared plans. Prompt text, incoming history and `clientContext` cannot change authorization: the channel replaces context/history with server-controlled values. Incoming prompts are text-only, at most 12000 UTF-8 bytes; attachments, tool stubs, forwarded identities and standalone tool endpoints are not enabled.
+The owner remains fixed. A pre-vault session may bind to its resulting verified owned vault; a session that began with an existing vault remains bound to it. User-authorized style, budget or intent revisions produce new signed context and require a new proposal/agreement within the same chat. Grants are rechecked before model calls, tools and prepared plans. The channel replaces incoming context/history with server-controlled intent and agreement. Text is capped at 12000 UTF-8 bytes; attachments, tool stubs, forwarded identities and standalone tool endpoints remain disabled.
 
 A scoped grant authorizes private discussion and preparation, not onchain execution. Expiry prevents further authorized preparation; it cannot revoke an already exported owner-signed transaction. Contract deadlines, nonces and owner signatures independently govern execution. Token revocation, wallet login, rate limits, token issuance endpoints and durable application session ownership records are application release gates.
 
@@ -49,13 +49,13 @@ A scoped grant authorizes private discussion and preparation, not onchain execut
 | --- | --- |
 | `get_investment_universe` | Reviewed asset IDs/names and dated evidence, with category, risk, registration and enabled state read from the live registry. Safe filters speculative assets; proposals recheck composition. |
 | `get_portfolio` | Authorized vault positions, base-unit balances, decimals, nonce and closed state. No NAV computation. |
-| `get_market_snapshot` | Approved-route quotes for 1 USDC into up to eight reviewed assets, with decimals and block references. Failed routes are marked unavailable; deployment mismatches fail closed. |
-| `propose_basket` | Five unique assets, exactly three crypto/two stocks, risk style, weights totaling 10000 bps, nonempty rationale and fresh asset-specific evidence references. Saves a proposal scoped to the current authorization and research snapshot. |
-| `prepare_purchase` | Accepts only the saved proposal ID, refreshes evidence and authorization, and invokes the execution planner with the signed user budget. Returns an exact approval or simulated wallet call, then ends the turn. |
+| `get_market_snapshot` | One-USDC asset quotes or explicit-size buy/sell order quotes, all from reviewed routes. Not independent fair value. |
+| `propose_basket` | Explained creation/deposit/rebalance action, five thesis-driven allocations and evidence, explicit slippage and ordered rebalance quantities/output floors. Returns a digest for user agreement. |
+| `prepare_purchase` | Legacy tool name for preparing the exact saved action after signed user agreement. Cannot record agreement itself. Returns a creation marker, exact approval or simulated call, then ends the turn. |
 
 Proposal records expire within five minutes or earlier when their cited evidence/authorization expires. Changed evidence, disabled assets, changed scope or expired authorization invalidate preparation. Integer allocation checks reject a budget too small to fund all five orders. Quantitative investment quality and whether a rationale is truly supported require separate evaluations; citation membership alone does not establish truth.
 
-Only the complete `prepare_purchase` **tool result** is authoritative for wallet UI. The model receives a short status without calldata. The application must render transaction quantities, addresses, minimum outputs, fees and expiry from the result, then obtain the owner's actual wallet signature. Assistant prose is never a transaction or fill receipt. After a USDC approval is mined, prepare again. Receipt monitoring and confirmation/reorg handling remain application work.
+The model receives only a short preparation status without calldata. The application revalidates the saved proposal and recorded user agreement to prepare its authoritative review; it never forwards upstream tool calldata directly. Render quantities, addresses, output floors, fees and expiry from that review, then obtain the embedded wallet's owner signature. Chat prose is not a receipt. The portfolio API implements receipt/reorg tracking separately.
 
 ## Research contract
 

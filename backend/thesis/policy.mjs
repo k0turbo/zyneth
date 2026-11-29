@@ -14,24 +14,36 @@ const address = z.string().transform((value, ctx) => {
 });
 const amount = z.string().regex(/^(0|[1-9][0-9]{0,38})$/).refine(value => BigInt(value) < (1n << 128n));
 export const grantInputSchema = z.object({
-  intentId: z.string().uuid(), chainId: z.literal(8453), owner: address, vault: address,
-  style: z.enum(["safe", "volatile"]), mode: z.enum(["discuss", "deposit"]), budgetUsdc: amount,
-  slippageBps: z.number().int().min(1).max(100).default(50),
-}).strict().refine(value => value.mode === "deposit" ? BigInt(value.budgetUsdc) > 0n : value.budgetUsdc === "0");
+  intentId: z.string().uuid(), chainId: z.literal(8453), owner: address, vault: address.nullable(),
+  style: z.enum(["safe", "volatile"]), mode: z.enum(["discuss", "deposit", "rebalance"]), budgetUsdc: amount,
+  slippageBps: z.number().int().min(1).max(1000).optional(),
+}).strict().refine(value => (value.mode === "deposit" ? BigInt(value.budgetUsdc) > 0n : value.budgetUsdc === "0")
+  && (value.mode !== "rebalance" || value.vault !== null));
+export const agreementSchema=z.object({id:z.string().uuid(),proposalId:z.string().regex(/^0x[0-9a-f]{64}$/),
+  termsHash:z.string().regex(/^0x[0-9a-f]{64}$/),nonce:z.string().regex(/^(0|[1-9][0-9]*)$/).nullable(),expiresAt:z.number().int().positive()}).strict();
 export const grantSchema = z.object({
   iss: z.literal(GRANT_ISSUER), aud: z.literal(GRANT_AUDIENCE), sub: z.string(),
   iat: z.number().int().nonnegative(), exp: z.number().int().positive(), context: grantInputSchema,
   sessionId: z.string().regex(/^wrun_[A-Za-z0-9_-]{1,160}$/).nullable(),
+  agreement: agreementSchema.nullable().optional(),
 }).strict();
+const trade=z.object({tokenIn:id,tokenOut:id,amountIn:amount.refine(value=>BigInt(value)>0n)}).strict();
 export const proposalInputSchema = z.object({
+  action:z.enum(["create_vault","deposit","rebalance"]),
   thesis: z.string().trim().min(1).max(2000),
+  executionExplanation:z.string().trim().min(1).max(2000),
   allocations: z.array(z.object({assetId:id, weightBps:z.number().int().min(1).max(9996),
     rationale:z.string().trim().min(1).max(1000), evidenceIds:z.array(id).min(1).max(4)}).strict()).length(5),
-}).strict();
+  execution:z.object({slippageBps:z.number().int().min(1).max(1000),orders:z.array(trade.extend({minAmountOut:amount.refine(value=>BigInt(value)>0n)})).min(1).max(20).nullable()}).strict().nullable(),
+}).strict().refine(value=>value.action==="create_vault"?value.execution===null:
+  value.execution!==null&&(value.action==="rebalance"?value.execution.orders!==null:value.execution.orders===null));
 export const prepareInputSchema = z.object({proposalId:z.string().regex(/^0x[0-9a-f]{64}$/)}).strict();
-export const assetListSchema = z.object({assetIds:z.array(id).min(1).max(8)}).strict();
+export const assetListSchema = z.union([z.object({assetIds:z.array(id).min(1).max(8)}).strict(),z.object({orders:z.array(trade).min(1).max(20)}).strict()]);
 export const fingerprint = value => `0x${createHash("sha256").update(JSON.stringify(value)).digest("hex")}`;
 export const grantFingerprint = grant => fingerprint(grant.context);
+export const proposalTerms=proposal=>({id:proposal.id,authorization:proposal.authorization,researchId:proposal.researchId,expiresAt:proposal.expiresAt,
+  action:proposal.action,thesis:proposal.thesis,executionExplanation:proposal.executionExplanation,allocations:proposal.allocations,execution:proposal.execution});
+export const proposalDigest=proposal=>fingerprint(proposalTerms(proposal));
 
 function requireSecret(secret) {
   requireExecution(typeof secret === "string" && Buffer.byteLength(secret) >= 32,
@@ -39,11 +51,11 @@ function requireSecret(secret) {
 }
 
 /// Trusted application-server helper. Call only after verifying the user's wallet session and choices.
-export function issueAgentGrant(context, secret, {now = Math.floor(Date.now()/1000), ttlSeconds = 900, sessionId = null} = {}) {
+export function issueAgentGrant(context, secret, {now = Math.floor(Date.now()/1000), ttlSeconds = 900, sessionId = null, agreement=null} = {}) {
   requireSecret(secret);
   requireExecution(Number.isInteger(ttlSeconds) && ttlSeconds >= 30 && ttlSeconds <= 900, "INVALID_GRANT", "Invalid grant lifetime");
   const parsed = grantInputSchema.parse(context);
-  const payload = grantSchema.parse({iss:GRANT_ISSUER, aud:GRANT_AUDIENCE, sub:parsed.owner.toLowerCase(), iat:now, exp:now+ttlSeconds, sessionId, context:parsed});
+  const payload = grantSchema.parse({iss:GRANT_ISSUER, aud:GRANT_AUDIENCE, sub:parsed.owner.toLowerCase(), iat:now, exp:now+ttlSeconds, sessionId, context:parsed,agreement});
   const header = Buffer.from(JSON.stringify({alg:"HS256",typ:"JWT"})).toString("base64url");
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
   return `${header}.${body}.${createHmac("sha256",secret).update(`${header}.${body}`).digest("base64url")}`;
@@ -85,7 +97,7 @@ export function sessionGrant(session, now) {
   const current = validateGrant(JSON.parse(session.auth.current.attributes?.grant), now);
   // The initial token may have expired during a long conversation; its identity binding remains fixed.
   const initial = grantSchema.parse(JSON.parse(session.auth.initiator.attributes?.grant));
-  requireExecution(current.sub === initial.sub && current.context.vault === initial.context.vault
+  requireExecution(current.sub === initial.sub && (initial.context.vault===null || current.context.vault === initial.context.vault)
     && session.auth.current.principalId === current.sub && session.auth.initiator.principalId === initial.sub,
   "SESSION_SCOPE_MISMATCH", "This session belongs to a different wallet or vault", 403);
   requireExecution(current.sessionId === session.id || (current.sessionId === null && session.turn?.sequence === 0),

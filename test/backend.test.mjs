@@ -98,6 +98,15 @@ test("rebalance funding uses minimum proceeds, never optimistic sale quotes",asy
   assert.equal(f.simulations(),0);
 });
 
+test("explicit agreed output floors survive quote refresh and a worse quote cannot lower them",async()=>{
+  const f=fixture(),orders=f.request.allocations.map(row=>({tokenIn:"USDC",tokenOut:row.assetId,amountIn:"200",minAmountOut:"200"}));
+  const request={owner:f.request.owner,vault:f.request.vault,style:"safe",depositUsdc:"1000",targetAssets:f.request.allocations.map(row=>row.assetId),orders};
+  const plan=await f.planner.prepare(request),decoded=vaultInterface.decodeFunctionData("execute",plan.transaction.data);
+  assert.ok(decoded[3].every(trade=>trade.minAmountOut===200n));
+  const original=f.chain.quote;f.chain.quote=async(route,amount,...rest)=>route.id==="gas"?original(route,amount,...rest):199n;
+  await assert.rejects(f.planner.prepare(request),error=>error.code==="NO_ROUTE");
+});
+
 test("freshness boundary rejects reorgs, expiration, fee jumps and changed execution state",async()=>{
   const f=fixture();
   for(const code of ["CHAIN_REORG","QUOTE_EXPIRED","STALE_NONCE","FEE_CHANGED","STATE_CHANGED"]){

@@ -51,7 +51,7 @@ const requestBase = {
 
 export const planRequestSchema = z.object({
   ...requestBase, targetAssets: z.array(id).length(5), depositUsdc: amount,
-  orders: z.array(z.object({tokenIn: id, tokenOut: id, amountIn: positiveAmount}).strict()).min(1).max(20),
+  orders: z.array(z.object({tokenIn: id, tokenOut: id, amountIn: positiveAmount,minAmountOut:positiveAmount.optional()}).strict()).min(1).max(20),
 }).strict();
 
 /// This is also the boundary for an LLM-generated proposal. Funding/owner values come from the user.
