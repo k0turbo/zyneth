@@ -43,7 +43,7 @@ export async function buildApp({store,identityVerifier,origin,allowLocalPreview=
   app.get("/api/config",async()=>({chainId:8453,privyAppId:identityVerifier?.appId??null,privyAppClientId:identityVerifier?.appClientId??null,
     tradingFees:portfolio?.config?tradingFeePolicy(portfolio.config):null,
     aiAllowance:{included:true,unit:"user_messages",dailyGrant:100,carryover:true,renewalTimezone:"UTC"},
-    preview:allowLocalPreview,capabilities:{profiles:true,trading:!!(portfolio&&agent),funding:false,portfolioRead:!!portfolio,transactionReviews:!!portfolio,agentConversations:!!(portfolio&&agent)}}));
+    preview:allowLocalPreview,capabilities:{profiles:true,trading:!!(portfolio&&agent),funding:false,portfolioRead:!!portfolio,transactionReviews:!!portfolio,agentConversations:!!(portfolio&&agent),marketReferences:!!portfolio?.thesis?.references}}));
   app.get("/api/session",async req=>{const profile=store.session(cookieToken(req));return {profile:profile?privateProfile(profile):null};});
   app.get("/api/ai/allowance",async req=>({allowance:store.aiAllowance(current(req).id)}));
   app.post("/api/auth/session",async(req,reply)=>{

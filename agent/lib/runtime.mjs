@@ -7,6 +7,7 @@ import {ExecutionPlanner} from "../../backend/planner.mjs";
 import {ThesisService} from "../../backend/thesis/service.mjs";
 import {loadResearch} from "../../backend/thesis/research.mjs";
 import {requireProductionFeeRecipient} from "../../backend/trading-fees.mjs";
+import {loadMarketReferences} from "../../backend/market-references.mjs";
 
 let pending;
 export function thesisRuntime() {
@@ -24,5 +25,9 @@ async function initialize() {
   const catalog=buildCatalog(config),request=new FetchRequest(BASE_RPC_URL);request.timeout=12000;
   const provider=new JsonRpcProvider(request,undefined,{cacheTimeout:-1,batchMaxCount:1});
   const chain=new BaseRpcChain(provider,config,catalog),planner=new ExecutionPlanner(config,chain);
-  return new ThesisService({planner,research:()=>loadResearch(ZYNETH_RESEARCH_FILE,catalog)});
+  try{
+    const references=process.env.ZYNETH_MARKET_REFERENCES_FILE?await loadMarketReferences(process.env.ZYNETH_MARKET_REFERENCES_FILE,
+      {chain,catalog,coingeckoApiKey:process.env.COINGECKO_API_KEY}):null;
+    return new ThesisService({planner,references,research:()=>loadResearch(ZYNETH_RESEARCH_FILE,catalog)});
+  }catch(error){provider.destroy();throw error;}
 }

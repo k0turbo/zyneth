@@ -110,6 +110,20 @@ test("included AI allowance is private, carries forward and rejects exhausted me
   assert.equal((await request("GET","/api/ai/allowance",undefined,alice.cookie)).json().allowance.remainingMessages,99);
 });
 
+test("market references require an owned conversation and validated IDs without consuming an AI message",async t=>{
+  const {request,alice,bob,portfolio,calls,create}=await setup(t),{conversation}=await create();
+  let inputs;
+  portfolio.thesis.referencePrices=async(raw,grant,{signal})=>{inputs=raw;assert.equal(grant.context.owner,owner);assert.ok(signal instanceof AbortSignal);
+    return {status:"observations",executionProtection:"not_evaluated",assets:[]};};
+  const url="/api/conversations/"+conversation.id+"/market-references?assetIds=USDC,asset1";
+  assert.equal((await request("GET",url)).statusCode,401);assert.equal((await request("GET",url,undefined,bob.cookie)).statusCode,404);
+  const response=await request("GET",url,undefined,alice.cookie);assert.equal(response.statusCode,200,response.body);assert.equal(response.headers["cache-control"],"no-store");
+  assert.deepEqual(inputs,{assetIds:["USDC","asset1"]});assert.equal(response.json().references.executionProtection,"not_evaluated");
+  assert.equal((await request("GET",url+",bad/field",undefined,alice.cookie)).statusCode,400);
+  assert.equal((await request("GET",url+"&owner="+other,undefined,alice.cookie)).statusCode,400);
+  assert.equal((await request("GET","/api/ai/allowance",undefined,alice.cookie)).json().allowance.remainingMessages,100);assert.equal(calls.send,0);
+});
+
 test("ambiguous upstream delivery is never automatically submitted again",async t=>{
   let sends=0;
   const {request,alice,create}=await setup(t,{agent:{send:async()=>{sends++;throw Error("private-provider-URL");}}}),{conversation}=await create();

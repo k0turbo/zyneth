@@ -21,6 +21,7 @@ export const agreementRequestSchema=z.object({proposalId:hash,agreementDigest:ha
 export const reviewSchema=z.object({proposalId:hash,agreementId:uuid}).strict();
 export const transactionSchema=z.object({reviewId:uuid,hash}).strict();
 export const cursorSchema=z.object({cursor:z.coerce.number().int().min(0).max(100000000).default(0)}).strict();
+export const referenceQuerySchema=z.object({assetIds:z.string().min(1).max(327).regex(/^[A-Za-z0-9._-]{1,40}(?:,[A-Za-z0-9._-]{1,40}){0,7}$/)}).strict();
 export function authorizedContext(owner,input){return grantInputSchema.parse({intentId:input.id,chainId:8453,owner,vault:input.vault,style:input.style,mode:input.mode,budgetUsdc:input.budgetUsdc,slippageBps:input.slippageBps});}
 export function publicProfile(row){return {handle:row.handle,displayName:row.display_name,bio:row.bio,theme:row.theme,isPublic:row.is_public===1,joinedAt:row.created_at};}
 export function privateProfile(row){return {...publicProfile(row),id:row.id,walletAddress:row.wallet,sessionExpiresAt:row.session_expires_at??null};}

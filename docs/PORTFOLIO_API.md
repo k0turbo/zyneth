@@ -84,6 +84,7 @@ All writes use JSON, the existing application cookie and the exact configured Or
 | `POST /api/conversations/:id/messages` | `{id,text,agreementId?}`; agreement ID is only for explicit user confirmation |
 | `GET /api/conversations/:id/events?cursor=0` | Finite normalized event batch and next cursor |
 | `GET /api/conversations/:id/research` | Fresh eligible universe and dated evidence for this context |
+| `GET /api/conversations/:id/market-references?assetIds=USDC,WETH` | Separate exact-token provider observations; private, no AI-message charge, no execution-policy pass implied |
 | `POST /api/conversations/:id/cancel` | `{}`; requests cooperative cancellation, not a refund or chain action |
 | `POST /api/conversations/:id/reviews` | `{proposalId,agreementId}`; prepares the exact current agreed proposal |
 | `GET /api/reviews` | Latest 30 owned review summaries |

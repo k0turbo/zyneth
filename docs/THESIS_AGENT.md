@@ -49,11 +49,13 @@ A scoped grant authorizes private discussion and preparation, not onchain execut
 | --- | --- |
 | `get_investment_universe` | Reviewed asset IDs/names and dated evidence, with category, risk, registration and enabled state read from the live registry. Safe filters speculative assets; proposals recheck composition. |
 | `get_portfolio` | Authorized vault positions, base-unit balances, decimals, nonce and closed state. No NAV computation. |
-| `get_market_snapshot` | One-USDC asset quotes or explicit-size buy/sell order quotes, all from reviewed routes. Not independent fair value. |
+| `get_market_snapshot` | Reviewed-route quotes plus separately configured exact-token Chainlink/CoinGecko observations. Source timestamps and DEX provenance are explicit; no execution-policy pass is inferred. |
 | `propose_basket` | Explained creation/deposit/rebalance action, five thesis-driven allocations and evidence, explicit slippage and ordered rebalance quantities/output floors. Returns a digest for user agreement. |
 | `prepare_purchase` | Legacy tool name for preparing the exact saved action after signed user agreement. Cannot record agreement itself. Returns a creation marker, exact approval or simulated call, then ends the turn. |
 
 The same five tools support [full liquidation](LIQUIDATION.md) when explicitly requested: empty replacement allocations, full-balance sales, net USDC floors, return to the owner wallet and permanent closure. Investment research freshness and asset eligibility are not prerequisites for explaining an exit from existing holdings. Current onchain balances, reviewed routes, agreement, full-call simulation and the owner signature still are.
+
+[Market references](MARKET_REFERENCES.md) preserve 24/7 DEX availability without a stock-market-hours cutoff. Provider coverage labels are metadata, not schedules. The observation layer is distinct from the numeric execution safeguards that still need product approval and implementation.
 
 Proposal records expire within five minutes or earlier when their cited evidence/authorization expires. Changed evidence, disabled assets, changed scope or expired authorization invalidate preparation. Integer allocation checks reject a budget too small to fund all five orders. Quantitative investment quality and whether a rationale is truly supported require separate evaluations; citation membership alone does not establish truth.
 

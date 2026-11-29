@@ -5,12 +5,13 @@ import {splitBudget} from "../schema.mjs";
 import {fingerprint,grantFingerprint,proposalInputSchema,proposalDigest,prepareInputSchema,assetListSchema,validateGrant} from "./policy.mjs";
 import {freshEvidence} from "./research.mjs";
 import {tradingFee,netUsdc,tradingFeePolicy} from "../trading-fees.mjs";
+import {unconfiguredReferences} from "../market-references.mjs";
 
 const assetInterface = new Interface(["function assets(address) view returns(uint8 kind,uint8 risk,bool registered,bool enabled)"]);
 const decimalsInterface = new Interface(["function decimals() view returns(uint8)"]);
 
 export class ThesisService {
-  constructor({planner,research,now=()=>Date.now()}) {this.planner=planner;this.chain=planner.chain;this.catalog=planner.catalog;this.research=research;this.now=now;}
+  constructor({planner,research,references=null,now=()=>Date.now()}) {this.planner=planner;this.chain=planner.chain;this.catalog=planner.catalog;this.research=research;this.references=references;this.now=now;}
 
   async scope(grant) {
     validateGrant(grant,Math.floor(this.now()/1000));
@@ -62,6 +63,15 @@ export class ThesisService {
       closed:(await this.chain.read(vault,vaultInterface,"closed",[],context))[0],valuation:"not_computed"};
   }
 
+  async referencePrices(raw,grant,options={}){
+    const request=assetListSchema.parse(raw);
+    requireExecution("assetIds" in request&&new Set(request.assetIds).size===request.assetIds.length,"INVALID_ASSETS","Select unique reference asset IDs");
+    requireExecution(request.assetIds.every(id=>this.catalog.assets.has(id)),"UNKNOWN_ASSET","Reference assets must be reviewed catalog entries");
+    const context=await this.scope(grant),result=this.references?await this.references.snapshot(request.assetIds,context,options):unconfiguredReferences();
+    validateGrant(grant,Math.floor(this.now()/1000));return result;
+  }
+  async referenceSnapshot(assetIds,context){return this.references?this.references.snapshot([...new Set(assetIds)],context):unconfiguredReferences();}
+
   async market(raw,grant) {
     const request=assetListSchema.parse(raw);
     if("orders" in request){
@@ -84,7 +94,9 @@ export class ThesisService {
         quotes.push({...order,status:best?"quoted":"unavailable",swapAmountIn:swapInput.toString(),grossQuotedAmountOut:best?.amount.toString()??null,
           tradingFeeUsdc:best?(buy?buyFee:sellFee).toString():null,quotedAmountOut:best?(best.amount-sellFee).toString():null,routeId:best?.routeId??null});
       }
-      return {block:{number:context.number,hash:context.hash,timestamp:context.timestamp},tradeQuotes:quotes,tradingFees:tradingFeePolicy(this.planner.config),
+      const references=await this.referenceSnapshot(request.orders.flatMap(order=>[order.tokenIn,order.tokenOut]),context);
+      validateGrant(grant,Math.floor(this.now()/1000));
+      return {block:{number:context.number,hash:context.hash,timestamp:context.timestamp},tradeQuotes:quotes,tradingFees:tradingFeePolicy(this.planner.config),references,
         notice:"Exact-size after-fee indicative quotes, not fair value or guaranteed fills. Sell fees use actual received USDC; budget buys at net minimum proceeds. Unavailable earlier quotes make later fee rounding indicative."};
     }
     const {assetIds}=request;requireExecution(new Set(assetIds).size===assetIds.length,"INVALID_ASSETS","Asset IDs must be unique");
@@ -104,7 +116,8 @@ export class ThesisService {
       const asset=this.catalog.assets.get(assetId),decimals=(await this.chain.read(asset.address,decimalsInterface,"decimals",[],context))[0];
       results.push({assetId,decimals:Number(decimals),status:best?"quoted":"unavailable",inputUsdc:"1000000",investedUsdc:"995000",tradingFeeUsdc:"5000",outputBaseUnits:best?.amount.toString()??null,routeId:best?.routeId??null});
     }
-    return {block:{number:context.number,hash:context.hash,timestamp:context.timestamp},quotes:results,tradingFees:tradingFeePolicy(this.planner.config),
+    const references=await this.referenceSnapshot([this.catalog.cash.id,...assetIds],context);validateGrant(grant,Math.floor(this.now()/1000));
+    return {block:{number:context.number,hash:context.hash,timestamp:context.timestamp},quotes:results,tradingFees:tradingFeePolicy(this.planner.config),references,
       notice:"Indicative approved-route quotes for 1 USDC. These are not NAV, equity share prices, or guaranteed fills; prepare a full-size plan before wallet review."};
   }
 

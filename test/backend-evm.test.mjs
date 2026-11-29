@@ -14,6 +14,7 @@ import {issueAgentGrant} from "../backend/thesis/policy.mjs";
 import {verifyPortfolioApplication} from "./helpers/portfolio-app.mjs";
 import {agreedGrant} from "./helpers/agreement.mjs";
 import {checkDeployment} from "../backend/deployment-check.mjs";
+import {MarketReferences} from "../backend/market-references.mjs";
 
 let compiled,anvil;
 const weth="0x4200000000000000000000000000000000000006";
@@ -70,6 +71,17 @@ test("private HTTP preparation, real approval, full vault simulation and owner e
   const thesis=new ThesisService({planner,research:async()=>research});
   const grant=JSON.parse(Buffer.from(issueAgentGrant({intentId:"00000000-0000-4000-8000-000000000001",chainId:8453,owner:owner.address,vault:vaultAddress,
     mode:"deposit",style:"safe",budgetUsdc:"1000",slippageBps:50},"isolated-agent-grant-secret-with-32-bytes").split(".")[1],"base64url").toString("utf8"));
+  const proxy=await deploy("MockReferenceFeed",admin),aggregator=await deploy("MockReferenceFeed",admin);
+  await tx(proxy.setAggregator(aggregator.target));
+  await tx(proxy.setPrice(12345678901n,Math.min((await provider.getBlock("latest")).timestamp,Math.floor(Date.now()/1000))-1));
+  thesis.references=new MarketReferences({chain:planner.chain,catalog:planner.catalog,config:{version:1,chainId:8453,coingecko:{enabled:false},chainlink:[{
+    assetId:"asset3",tokenAddress:constituents[3].target,proxy:await deployment(proxy),aggregator:await deployment(aggregator),expectedDecimals:8,
+    expectedDescription:"Synthetic token / USD",priceBasis:"usd_per_token",marketCoverage:"24_5",includesB20Multiplier:true}]}});
+  const observed=await thesis.referencePrices({assetIds:["asset3"]},grant);
+  assert.equal(observed.assets[0].observations[0].priceUsd,"123.45678901");assert.equal(observed.executionProtection,"not_evaluated");
+  await tx(proxy.setAggregator(router.target));
+  assert.equal((await thesis.referencePrices({assetIds:["asset3"]},grant)).assets[0].observations[0].reason,"REFERENCE_BINDING_CHANGED");
+  await tx(proxy.setAggregator(aggregator.target));
   const proposed=await thesis.propose({action:"deposit",executionExplanation:"Synthetic agreed deposit",execution:{slippageBps:50,orders:null},thesis:"Synthetic test of the agent-to-vault boundary",allocations:constituents.map((a,i)=>({assetId:`asset${i}`,weightBps:2000,
     rationale:"Synthetic fixture classification",evidenceIds:[`e${i}`]}))},grant);
   const agentApproval=await thesis.prepare({proposalId:proposed.id},agreedGrant(grant,proposed),proposed);assert.equal(agentApproval.status,"approval_required");

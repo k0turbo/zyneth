@@ -111,6 +111,16 @@ test("reviewed evidence, onchain classifications and dated market reads ground t
   assert.equal(f.prepared().owner,context.owner);assert.equal(f.prepared().budgetUsdc,context.budgetUsdc);
 });
 
+test("market reference observations stay separate from quotes, deduplicate exact IDs and do not create trading authority",async()=>{
+  const f=fixture();let selected;
+  assert.equal((await f.service.referencePrices({assetIds:["crypto1"]},f.grant)).status,"not_configured");
+  f.service.references={snapshot:async(ids,block)=>{selected=ids;assert.equal(block.number,100);return {status:"observations",executionProtection:"not_evaluated",assets:[]};}};
+  const market=await f.service.market({assetIds:["crypto1","stock1"]},f.grant);
+  assert.deepEqual(selected,["USDC","crypto1","stock1"]);assert.equal(market.references.executionProtection,"not_evaluated");assert.equal(f.prepared(),null);
+  await assert.rejects(f.service.referencePrices({assetIds:["invented"]},f.grant),{code:"UNKNOWN_ASSET"});
+  await assert.rejects(f.service.referencePrices({assetIds:["crypto1","crypto1"]},f.grant),{code:"INVALID_ASSETS"});
+});
+
 test("agreement must bind the exact proposal; the model cannot prepare by claiming user consent",async()=>{
   const f=fixture(),saved=await f.service.propose(f.input,f.grant);
   await assert.rejects(f.service.prepare({proposalId:saved.id},f.grant,saved),error=>error.code==="AGREEMENT_REQUIRED");

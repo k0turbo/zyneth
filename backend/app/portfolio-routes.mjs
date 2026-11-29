@@ -1,5 +1,5 @@
 import {ExecutionError,requireExecution} from "../errors.mjs";
-import {authorizedContext,conversationSchema,cursorSchema,emptySchema,hash,messageSchema,reviewSchema,transactionSchema,uuid,vaultSelectionSchema,agreementRequestSchema,intentSchema} from "./schema.mjs";
+import {authorizedContext,conversationSchema,cursorSchema,emptySchema,hash,messageSchema,reviewSchema,transactionSchema,uuid,vaultSelectionSchema,agreementRequestSchema,intentSchema,referenceQuerySchema} from "./schema.mjs";
 import {randomUUID} from "node:crypto";
 import {proposalDigest,fingerprint} from "../thesis/policy.mjs";
 import {projectEvent} from "./events.mjs";
@@ -147,6 +147,12 @@ export function registerPortfolioRoutes(app,{store,current,portfolio,agent,pool=
   app.get("/api/conversations/:id/research",async req=>owned(req,async profile=>{
     const conversation=readyConversation(req.params.id,profile.id);
     return {universe:await portfolio.thesis.universe(internalGrant(conversation.context))};
+  }));
+  app.get("/api/conversations/:id/market-references",async req=>owned(req,async(profile,signal)=>{
+    const conversation=readyConversation(req.params.id,profile.id),query=referenceQuerySchema.parse(req.query);
+    store.limit("references:"+profile.id,20);
+    const references=await portfolio.thesis.referencePrices({assetIds:query.assetIds.split(",")},internalGrant(conversation.context),{signal});
+    currentIntent(conversation,profile.id);return {references};
   }));
   app.post("/api/conversations/:id/cancel",async req=>{
     agentAvailable();return owned(req,async(profile,signal)=>{
