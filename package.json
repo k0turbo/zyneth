@@ -14,7 +14,7 @@
     "verify:base": "node scripts/verify-base.mjs",
     "start:execution": "node backend/start.mjs",
     "start:app": "node backend/app/start.mjs",
-    "test:app": "node --test test/app.test.mjs",
+    "test:app": "node --test --test-concurrency=1 test/app*.test.mjs",
     "build:agent": "node scripts/agent-cli.mjs build",
     "start:agent": "node scripts/agent-cli.mjs start",
     "typecheck:agent": "tsc -p tsconfig.agent.json",

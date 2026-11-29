@@ -10,6 +10,8 @@ See the [delivery roadmap](docs/ROADMAP.md) for implementation stages and launch
 
 The [account API](docs/ACCOUNTS.md) supports Google/Apple identities bound to automatically created user-controlled embedded wallets. Profiles are public by default with a private toggle. This repository is backend and contracts only; frontend source belongs in the planned separate `zyneth-fronted` repository.
 
+The [portfolio API](docs/PORTFOLIO_API.md) connects those accounts to verified vault ownership, private agent conversations, empty-vault creation, immutable approval/execution reviews, live holdings and canonical receipt tracking. These integrations are disabled until a reviewed runtime is configured. Wallet signing belongs in the separate frontend; neither backend nor agent can sign or broadcast.
+
 ## Contracts
 
 - `ZynethAssetRegistry`: curated token categories, risk tiers, execution-adapter permissions, and an execution pause. Administration uses two-step ownership transfer. It cannot transfer vault assets.

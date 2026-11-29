@@ -100,20 +100,21 @@ export class BaseRpcChain {
     return result[0];
   }
 
-  async simulate(intent, data, context) {
+  async simulate(intent, data, context, reviewedFees = {}) {
     const transaction = {from: intent.owner, to: intent.vault, data, value: "0x0"};
     await this.provider.send("eth_call", [transaction, context.tag]);
     const estimate = BigInt(await this.provider.send("eth_estimateGas", [transaction, context.tag]));
-    const gasLimit = (estimate * BigInt(this.config.policy.gasBufferBps) + 9999n) / 10000n;
-    requireExecution(estimate > 0n && gasLimit <= BigInt(this.config.policy.maxGas), "GAS_LIMIT_EXCEEDED", "Plan exceeds configured gas policy");
+    const gasLimit = reviewedFees.gasLimit ?? (estimate * BigInt(this.config.policy.gasBufferBps) + 9999n) / 10000n;
+    const maxFeePerGas=reviewedFees.maxFeePerGas??context.maxFeePerGas,maxPriorityFeePerGas=reviewedFees.maxPriorityFeePerGas??context.maxPriorityFeePerGas;
+    requireExecution(estimate > 0n && gasLimit >= estimate && gasLimit <= BigInt(this.config.policy.maxGas), "GAS_LIMIT_EXCEEDED", "Plan exceeds configured gas policy");
     // Estimate the L1 component using the protocol's unsigned-transaction-size upper-bound API.
     const nonce = BigInt(await this.provider.send("eth_getTransactionCount", [intent.owner, context.tag]));
     requireExecution(nonce <= BigInt(Number.MAX_SAFE_INTEGER), "RPC_UNAVAILABLE", "Unsupported account nonce", 503);
     const unsigned = Transaction.from({type: 2, chainId: 8453, to: intent.vault, data, value: 0n, nonce: Number(nonce), gasLimit,
-      maxFeePerGas: context.maxFeePerGas, maxPriorityFeePerGas: context.maxPriorityFeePerGas}).unsignedSerialized;
+      maxFeePerGas, maxPriorityFeePerGas}).unsignedSerialized;
     const l1Fee = (await this.read(gasOracle, feeInterface, "getL1FeeUpperBound", [getBytes(unsigned).length], context))[0];
     const operatorFee = (await this.read(gasOracle, feeInterface, "getOperatorFee", [gasLimit], context))[0];
-    const totalFee = gasLimit * context.maxFeePerGas + l1Fee + operatorFee;
+    const totalFee = gasLimit * maxFeePerGas + l1Fee + operatorFee;
     return {estimate, gasLimit, l1Fee, operatorFee, totalFee};
   }
 

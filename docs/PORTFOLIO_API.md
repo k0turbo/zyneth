@@ -1,0 +1,124 @@
+# Verified accounts, vaults and private agent sessions
+
+This backend connects the [social account API](ACCOUNTS.md) to the reviewed Base factory, the private Claude agent and the execution planner. Frontend source belongs in the separate planned `zyneth-fronted` repository.
+
+## Authority
+
+```mermaid
+flowchart LR
+  A[Google or Apple identity] --> B[Verified embedded wallet]
+  B --> C[Application cookie]
+  C --> D[Check factory and vault owner]
+  D --> E[Private agent conversation]
+  E --> F[Validated five-asset proposal]
+  F --> G[Immutable transaction review]
+  G --> H[Re-simulate the same call]
+  H --> I[User's embedded wallet signs]
+  I --> J[Base receipt and canonical block checks]
+```
+
+The wallet address always comes from the verified application session. Client requests cannot select an owner, a raw agent session, model, router, approval spender or calldata. Every conversation fixes its vault, style, mode, USDC budget and slippage. Changing these choices requires a new conversation. Claude Opus 5.5 remains fixed for all prompts and compaction.
+
+Agent grants are minted inside the application service and bound to the actual private session. Neither grants nor upstream session IDs reach a browser. Only successful, correlated `propose_basket` tool facts can populate the proposal store. Their authorization fingerprint and content hash must match the conversation. Assistant prose, JSON inside a reply, reasoning, tool inputs and unknown events cannot create reviews.
+
+A review is prepared again through the trusted thesis/execution service using the saved proposal. Evidence, expiry, registry rules, owner, funding and allocation weights are rechecked. Upstream tool calldata is never forwarded as a wallet request. No backend or agent signing/broadcast capability is added.
+
+Each conversation also records the vault nonce at authorization. Preparing or refreshing a purchase requires that nonce to be unchanged. A completed execution or an out-of-band vault change therefore requires a new conversation/deposit intent; the same budget intent cannot silently prepare repeated deposits after execution.
+
+## Enable the integration
+
+The default account service still works without a chain or agent runtime. To enable portfolio reads and reviews, add these server settings to the [account runtime configuration](ACCOUNTS.md):
+
+| Variable | Purpose |
+| --- | --- |
+| `ZYNETH_ENABLE_PORTFOLIO_API=true` | Explicitly enable reviewed portfolio integration |
+| `BASE_RPC_URL` | Read-only Base Mainnet RPC; HTTPS except local tests |
+| `ZYNETH_EXECUTION_CONFIG` | Reviewed execution catalog and deployed bytecode hashes |
+| `ZYNETH_RESEARCH_FILE` | Reviewed, dated research file |
+| `ZYNETH_BOOTSTRAP_ASSETS` | Five comma-separated asset IDs for an empty Safe starter vault |
+| `ZYNETH_AGENT_URL` | Private HTTPS or loopback agent origin; no path or query |
+| `ZYNETH_AGENT_AUTH_SECRET` | At least 32 bytes, shared with the private agent |
+
+Use the existing execution/research schemas. Mainnet runtime requires canonical Base USDC. No live addresses or route catalog are invented by the application. The starter basket must satisfy three crypto, two stocks and Established classification at the current registry. These are configured constituents of an empty vault; creation spends only network gas and does not invest USDC.
+
+Run the account service and the [agent service](THESIS_AGENT.md) separately. Give the AI Gateway credential only to the agent, and the Privy application secret only to the account service. The account service uses read-only chain access and the shared grant secret. It does not need the execution service's bearer token because it invokes the same planner module locally.
+
+The account database migration adds tables and indexes without altering existing profile/session columns. It now persists private conversation-to-session mappings, message hashes and delivery receipts, correlated call IDs, validated proposals, immutable reviews and transaction tracking. Full user/assistant transcripts remain in the private Eve runtime; proposal rationales and thesis text are private application data. Keep both stores on durable protected storage with backups and a retention policy. Runtime data stays outside Git.
+
+## Frontend sequence
+
+1. Complete Google/Apple sign-in and automatic embedded wallet provisioning, then exchange the provider token for the application cookie.
+2. Read `/api/config`. Capability flags distinguish portfolio reads, transaction reviews and private conversations. Funding remains disabled. A configured service can still be unavailable; handle explicit errors.
+3. List the user's factory-indexed vaults and select an owned vault. A user without a vault requests an empty-vault review, reviews its assets and network fees, validates the review, and signs its exact transaction through the embedded wallet.
+4. Submit the transaction hash for tracking and poll it. After two canonical Base L2 blocks, the first created vault is selected automatically if the account has no selected portfolio. Polling older creation receipts never changes an existing selection.
+5. Create a conversation with explicit style, mode and budget. `discuss` requires a zero budget. `deposit` requires a positive USDC base-unit amount. Send a message with a fresh message UUID.
+6. Poll private events from cursor zero, then use each returned `nextCursor`. Deduplicate displayed events by their `id`. A cursor is a source-line position, not an event count. Replaying facts is safe. Read the research endpoint to resolve evidence IDs and dates; match its research ID to the displayed proposal. Render prose as text, and open HTTPS evidence links with `noopener`.
+7. Request a review for a validated proposal. An `approve` review permits exactly that USDC budget to the user's vault. It contains no executable basket purchase. Validate/sign/track the approval, then refresh the review to obtain a new, fully simulated execution review.
+8. Display the exact new review, including the five assets, input quantities, minimum outputs, route IDs, expiry and fees. Validate immediately before asking the embedded wallet to sign. Sign only `review.payload.transaction`; never infer a transaction from assistant text.
+9. Track the execution hash and refresh the user's live holdings after confirmation. A returned plan or successful signature is not an execution receipt.
+
+Review refresh always creates a new ID. It may return another approval or a newly quoted execution, and must be shown for user review again. Validation resimulates the stored call without changing its calldata, gas or fee fields. Expiry, reorgs, block age, used nonces, sufficient existing allowance, insufficient gas and changed execution state require a refresh. The wallet SDK must also show its current network fees.
+
+The initial mode requires an undelegated embedded EOA and ETH for Base network fees. Do not enable EIP-7702 delegation, smart accounts or sponsorship without implementing and reviewing a compatible execution path. Wallet connection to an external provider is not required.
+
+This stage supports agent-authorized deposit purchases and top-ups accepted by the current planner. Arbitrary rebalance sell-order generation remains a separate stage; unsupported replacements fail simulation atomically. No USD NAV, percentage allocation by current market value, P&L, equity share price or investment performance is fabricated.
+
+## API
+
+All writes use JSON, the existing application cookie and the exact configured Origin. Private endpoints return 401 without a valid session; another account's opaque record returns 404. All responses use `Cache-Control: no-store`.
+
+| Method and route | Body/query and result |
+| --- | --- |
+| `GET /api/vaults?cursor=0` | Up to ten factory vaults, total, next cursor and block |
+| `POST /api/me/vault` | `{"vault":"0x..."}`; verifies factory and immutable owner before selection |
+| `GET /api/wallet` | Own wallet USDC units/decimals and ETH wei at a pinned block |
+| `GET /api/portfolio` | Selected vault and balances, or null if none selected |
+| `GET /api/profiles/:handle/portfolio` | Public selected vault and holdings only; private profile is 404 |
+| `POST /api/vaults/prepare` | `{}`; returns an empty-vault creation review |
+| `GET /api/conversations` | Latest 50 owned conversation summaries |
+| `POST /api/conversations` | Explicit context below; returns an application conversation ID |
+| `POST /api/conversations/:id/messages` | `{"id":"UUID","text":"..."}`; returns acceptance/delivery ID |
+| `GET /api/conversations/:id/events?cursor=0` | Finite normalized event batch and next cursor |
+| `GET /api/conversations/:id/research` | Fresh eligible universe and dated evidence for this context |
+| `POST /api/conversations/:id/cancel` | `{}`; requests cooperative cancellation, not a refund or chain action |
+| `POST /api/conversations/:id/reviews` | `{"proposalId":"0x..."}`; prepares and persists a fresh owned review |
+| `GET /api/reviews` | Latest 30 owned review summaries |
+| `GET /api/reviews/:id` | Immutable review, expiry and last validation time |
+| `POST /api/reviews/:id/refresh` | `{}`; returns a new review ID |
+| `POST /api/reviews/:id/validate` | `{}`; checks the same call and returns it without signing |
+| `POST /api/transactions` | `{"reviewId":"UUID","hash":"0x..."}`; only for a previously validated review |
+| `GET /api/transactions` | Latest 30 private tracked transactions |
+| `GET /api/transactions/:hash` | Rechecks the actual transaction, receipt and canonical block |
+
+Conversation input:
+
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000001",
+  "vault": "0xYourFactoryVault",
+  "style": "safe",
+  "mode": "deposit",
+  "budgetUsdc": "50000000",
+  "slippageBps": 50
+}
+```
+
+The illustrative vault placeholder must be replaced with a real owned address. `50000000` is 50 USDC with six decimals. Use integer strings, never floating-point amounts. Style is `safe` or `volatile`; slippage is capped at 100 basis points at this boundary, with potentially stricter execution policy.
+
+Normalized event types: `user_message`, `assistant_message`, `activity`, `proposal`, `purchase_prepared`, `turn_completed`. `purchase_prepared` only tells the client to request a server-validated review. It contains no calldata. Reasoning, arbitrary tool output, file attachments, raw auth and upstream session metadata are excluded. An expired historical proposal may still be displayed, but cannot authorize a new review.
+
+## Delivery, capacity and receipts
+
+The pinned Eve SDK does not expose message idempotency keys. The application therefore persists a message-ID/content-hash claim before its single upstream send attempt. A successful repeat returns the recorded receipt; different text with the same ID is rejected. Pending or ambiguous sends return `DELIVERY_UNCERTAIN` and are never automatically re-sent. Read the transcript before explicitly sending a new message. Conversation creation has equivalent pending/uncertain handling; an ambiguous idle session is not reused, and creation sends no model message.
+
+Finite event reads check the current application session while consuming facts and before returning data. Reads use the pinned SDK's framing/cursor handling, capped event batches and bounded time. The service bounds concurrent work globally to four requests and two per account; timed-out underlying RPC work keeps its slot until it actually settles. Rate limits cap new messages at ten/minute and 100/day per profile, with 50 message attempts per conversation and 100 conversation records per profile in this initial release. Provider spend limits and live model evaluation remain operational release requirements.
+
+A submitted hash is checked against the actual chain transaction's from, target, calldata, value and chain ID. A hash not yet visible at the RPC is `unverified`, not confirmed. Statuses include `submitted`, `included`, `confirmed`, `reverted`, `reorged`, `replaced_or_dropped` and `rejected`. A previously observed nonce consumed by another transaction produces the replacement/drop label, not a successful fill.
+
+Confirmation means two canonical Base L2 blocks, explicitly not Ethereum finality. Polling continues to recheck canonicality even after confirmation. Creation additionally requires the matching factory event and current vault ownership. If a tracked creation reorgs, its automatically selected vault is cleared. Public holdings recheck profile visibility after asynchronous chain reads; they expose no wallet cash balance, conversation, budget, proposal or pending transaction.
+
+## Verification and remaining release gates
+
+Offline API tests cover ownership, cross-account isolation, duplicate/ambiguous delivery, safe event projection, privacy changes during reads, logout, review boundaries and timeout capacity. The actual compiled agent is exercised through the production SDK without model inference. An isolated EVM test walks social identity through empty-vault creation, research/proposal validation, exact approval, five-asset execution, receipt confirmation, a reverted transaction and a creation reorg.
+
+No production deployment, funded Mainnet transaction, live Google/Apple login or paid model evaluation has been performed. Privy/provider configuration, a reviewed live catalog/research feed, economic protections, independent review, durable production agent storage, monitoring and the separate embedded-wallet frontend remain release gates.

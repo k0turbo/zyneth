@@ -6,6 +6,7 @@ import {fileURLToPath} from "node:url";
 import {setTimeout as sleep} from "node:timers/promises";
 import {once} from "node:events";
 import {issueAgentGrant} from "../../backend/thesis/policy.mjs";
+import {AgentClient} from "../../backend/app/agent-client.mjs";
 
 async function freePort() {
   const listener=net.createServer();listener.listen(0,"127.0.0.1");await once(listener,"listening");
@@ -46,5 +47,11 @@ test("compiled private agent accepts scoped creation and rejects cross-session a
   assert.equal((await send(`/eve/v1/session/${sessionId}`,own,{message:"x".repeat(12001)})).status,400);
   assert.equal((await send(`/eve/v1/session/${sessionId}`,own,{message:[{type:"file",mediaType:"text/plain",data:"dGVzdA=="}]})).status,415);
   assert.equal((await send(`/eve/v1/session/${sessionId}`,own,{message:"Test",model:"other"})).status,400);
+  const transport=new AgentClient({url,secret});
+  const records=[],next=await transport.read({context,session_id:sessionId},0,value=>records.push(value),AbortSignal.timeout(10000));
+  assert.ok(Number.isInteger(next)&&next>=0);assert.ok(records.every(value=>typeof value.type==="string"));
+  const idle=await transport.create(context,AbortSignal.timeout(10000));assert.match(idle,/^wrun_/);
+  const idleToken=issueAgentGrant(context,secret,{sessionId:idle});
+  assert.ok((await send(`/eve/v1/session/${idle}/end`,idleToken,{reason:"Offline transport test complete"})).ok);
   assert.ok((await send(`/eve/v1/session/${sessionId}/end`,own,{reason:"Offline authorization test complete"})).ok);
 });

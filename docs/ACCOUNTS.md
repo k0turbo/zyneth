@@ -8,7 +8,7 @@ The application API verifies Privy access tokens, fetches the authoritative Priv
 
 Profiles start public with a random username and matching display name. Google/Apple names, emails and provider identifiers never enter public responses. Users can edit their username, display name, bio, color and visibility. Public responses have an explicit field allowlist. Private profiles return 404 at their current and historical usernames and disappear from the directory immediately. Previous usernames remain reserved against impersonation. Public responses use `Cache-Control: no-store`; clients must recheck visibility rather than retain public snapshots indefinitely.
 
-The SQLite database stores profile ownership and hashed application sessions. It contains no research conversations or trade plans. Research remains in the existing private agent runtime. This service does not yet issue conversation grants, sign transactions, broadcast transactions, expose wallet keys, or return live holdings. Its capability flags explicitly report trading and funding unavailable.
+The SQLite database stores profile ownership and hashed application sessions. Optional [portfolio integration](PORTFOLIO_API.md) also stores private session mappings, validated proposals, transaction reviews and receipt tracking. Full research transcripts remain in the private agent runtime. The service never signs, broadcasts or exposes wallet keys. Without the explicitly configured integration, trading capabilities remain disabled; funding remains disabled in this release.
 
 ## Runtime
 
@@ -89,7 +89,7 @@ This enforces website access by IP location, not residency. It changes no contra
 
 ## Next integration
 
-Connect the verified account to factory-indexed vault ownership, private agent conversation grants and a transaction-review API. Then implement embedded-wallet signing in `zyneth-fronted`, exact USDC approval, freshly simulated execution, receipts/reorg tracking, and live public holdings respecting profile visibility.
+The [portfolio API](PORTFOLIO_API.md) connects verified accounts to factory-indexed vault ownership, private agent conversations, exact USDC approvals, freshly simulated transaction reviews, receipt/reorg tracking and visibility-controlled live holdings. Next, implement embedded-wallet signing and the review experience in `zyneth-fronted`, and complete credentialed provider/model verification and release hardening.
 
 The agent remains Claude Opus 5.5 for every prompt and summary, with no signing authority. Initial signing uses the user's embedded EOA; sponsorship and smart accounts require a separate reviewed execution path. Current execution preparation checks that ETH gas is funded. Public profiles do not imply public research chats or pending plans.
 

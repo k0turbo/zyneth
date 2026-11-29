@@ -11,6 +11,7 @@ import {buildServer} from "../backend/server.mjs";
 import {ThesisService} from "../backend/thesis/service.mjs";
 import {parseResearch} from "../backend/thesis/research.mjs";
 import {issueAgentGrant} from "../backend/thesis/policy.mjs";
+import {verifyPortfolioApplication} from "./helpers/portfolio-app.mjs";
 
 let compiled,anvil;
 const weth="0x4200000000000000000000000000000000000006";
@@ -76,6 +77,9 @@ test("private HTTP preparation, real approval, full vault simulation and owner e
   assert.equal(await vault.nonce(),1n);assert.equal(await cash.balanceOf(owner.address),0n);
   for(const constituent of constituents)assert.equal(await constituent.balanceOf(vaultAddress),100n);
   assert.equal(await cash.allowance(vaultAddress,adapter.target),0n);assert.equal(await cash.allowance(adapter.target,router.target),0n);
+  await t.test("social account to empty vault, validated agent review, purchase receipts and creation reorg",async subtest=>{
+    await verifyPortfolioApplication(subtest,{provider,thesis,cash,oldOwner:owner,bootstrapAssets:constituents.map((a,i)=>`asset${i}`)});
+  });
   await tx(vault.close());
   const closed=await app.inject({method:"POST",url:"/v1/baskets/prepare",headers:{authorization:`Bearer ${serviceToken}`},payload:body});
   assert.equal(closed.statusCode,409);assert.equal(closed.json().error.code,"VAULT_CLOSED");

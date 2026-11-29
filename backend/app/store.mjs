@@ -16,6 +16,21 @@ export class AppStore {
         expires_at INTEGER NOT NULL,provider_expires_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS app_revoked_sessions(sid_hash TEXT PRIMARY KEY,expires_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS app_limits(key TEXT PRIMARY KEY,window INTEGER NOT NULL,hits INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS app_portfolios(profile_id TEXT PRIMARY KEY REFERENCES app_profiles(id),vault TEXT NOT NULL,creation_hash TEXT);
+      CREATE TABLE IF NOT EXISTS app_conversations(id TEXT PRIMARY KEY,profile_id TEXT NOT NULL REFERENCES app_profiles(id),context TEXT NOT NULL,
+        initial_nonce TEXT NOT NULL,session_id TEXT UNIQUE,status TEXT NOT NULL DEFAULT 'preparing',created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS app_messages(conversation_id TEXT NOT NULL REFERENCES app_conversations(id),id TEXT NOT NULL,content_hash TEXT NOT NULL,
+        status TEXT NOT NULL,receipt TEXT,PRIMARY KEY(conversation_id,id));
+      CREATE TABLE IF NOT EXISTS app_calls(conversation_id TEXT NOT NULL REFERENCES app_conversations(id),id TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(conversation_id,id));
+      CREATE TABLE IF NOT EXISTS app_proposals(conversation_id TEXT NOT NULL REFERENCES app_conversations(id),id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(conversation_id,id));
+      CREATE TABLE IF NOT EXISTS app_reviews(id TEXT PRIMARY KEY,profile_id TEXT NOT NULL REFERENCES app_profiles(id),conversation_id TEXT REFERENCES app_conversations(id),
+        kind TEXT NOT NULL,context TEXT NOT NULL,proposal_id TEXT,payload TEXT NOT NULL,expires_at INTEGER NOT NULL,validated_at INTEGER,created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS app_transactions(hash TEXT PRIMARY KEY,profile_id TEXT NOT NULL REFERENCES app_profiles(id),review_id TEXT NOT NULL REFERENCES app_reviews(id),
+        status TEXT NOT NULL,nonce TEXT,block_number INTEGER,block_hash TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS app_model_usage(profile_id TEXT NOT NULL REFERENCES app_profiles(id),day INTEGER NOT NULL,hits INTEGER NOT NULL,PRIMARY KEY(profile_id,day));
+      CREATE INDEX IF NOT EXISTS app_conversations_owner ON app_conversations(profile_id,created_at DESC);
+      CREATE INDEX IF NOT EXISTS app_reviews_owner ON app_reviews(profile_id,created_at DESC);
+      CREATE INDEX IF NOT EXISTS app_transactions_owner ON app_transactions(profile_id,created_at DESC);
     `);
   }
   close(){this.db.close();}
@@ -71,10 +86,64 @@ export class AppStore {
   }
   publicProfile(handle){return this.db.prepare("SELECT p.* FROM app_handles h JOIN app_profiles p ON p.id=h.profile_id WHERE h.handle=? AND p.is_public=1").get(handle);}
   publicProfiles(){return this.db.prepare("SELECT * FROM app_profiles WHERE is_public=1 ORDER BY created_at DESC LIMIT 24").all();}
+  portfolio(profileId){return this.db.prepare("SELECT vault,creation_hash FROM app_portfolios WHERE profile_id=?").get(profileId)??null;}
+  selectVault(profileId,vault,creationHash=null){this.db.prepare("INSERT INTO app_portfolios VALUES(?,?,?) ON CONFLICT(profile_id) DO UPDATE SET creation_hash=CASE WHEN app_portfolios.vault=excluded.vault THEN COALESCE(excluded.creation_hash,app_portfolios.creation_hash) ELSE excluded.creation_hash END,vault=excluded.vault").run(profileId,vault,creationHash);}
+  clearCreation(hash){this.db.prepare("DELETE FROM app_portfolios WHERE creation_hash=?").run(hash);}
+  conversation(id,profileId){
+    const row=this.db.prepare("SELECT * FROM app_conversations WHERE id=? AND profile_id=?").get(id,profileId);
+    requireExecution(row,"NOT_FOUND","Conversation not found",404);return {...row,context:JSON.parse(row.context)};
+  }
+  conversations(profileId){return this.db.prepare("SELECT id,context,status,created_at FROM app_conversations WHERE profile_id=? ORDER BY created_at DESC LIMIT 50").all(profileId).map(row=>({...row,context:JSON.parse(row.context)}));}
+  beginConversation(id,profileId,context,initialNonce) {
+    return this.atomic(()=>{
+      const existing=this.db.prepare("SELECT 1 FROM app_conversations WHERE id=?").get(id);
+      if(existing){const row=this.conversation(id,profileId);requireExecution(JSON.stringify(row.context)===JSON.stringify(context),"IDEMPOTENCY_CONFLICT","Conversation choices changed; use a new conversation",409);return {created:false,row};}
+      requireExecution(this.db.prepare("SELECT COUNT(*) AS n FROM app_conversations WHERE profile_id=?").get(profileId).n<100,"CONVERSATION_LIMIT","Conversation limit reached",429);
+      this.db.prepare("INSERT INTO app_conversations(id,profile_id,context,initial_nonce,created_at) VALUES(?,?,?,?,?)").run(id,profileId,JSON.stringify(context),initialNonce,Date.now());
+      return {created:true,row:this.conversation(id,profileId)};
+    });
+  }
+  bindConversation(id,sessionId){this.db.prepare("UPDATE app_conversations SET session_id=?,status='ready' WHERE id=? AND status='preparing'").run(sessionId,id);}
+  uncertainConversation(id){this.db.prepare("UPDATE app_conversations SET status='uncertain' WHERE id=? AND status='preparing'").run(id);}
+  claimMessage(conversationId,id,text){
+    return this.atomic(()=>{
+      const row=this.db.prepare("SELECT * FROM app_messages WHERE conversation_id=? AND id=?").get(conversationId,id),contentHash=digest(text);
+      if(row){requireExecution(row.content_hash===contentHash,"IDEMPOTENCY_CONFLICT","Message ID was reused for different text",409);return {created:false,...row,receipt:row.receipt?JSON.parse(row.receipt):null};}
+      requireExecution(this.db.prepare("SELECT COUNT(*) AS n FROM app_messages WHERE conversation_id=?").get(conversationId).n<50,"MESSAGE_LIMIT","Start a new conversation to continue",429);
+      this.db.prepare("INSERT INTO app_messages VALUES(?,?,?,'sending',NULL)").run(conversationId,id,contentHash);return {created:true};
+    });
+  }
+  settleMessage(conversationId,id,status,receipt=null){this.db.prepare("UPDATE app_messages SET status=?,receipt=? WHERE conversation_id=? AND id=?").run(status,receipt?JSON.stringify(receipt):null,conversationId,id);}
+  rememberCall(conversationId,id,name){this.db.prepare("INSERT INTO app_calls VALUES(?,?,?) ON CONFLICT DO NOTHING").run(conversationId,id,name);}
+  callName(conversationId,id){return this.db.prepare("SELECT name FROM app_calls WHERE conversation_id=? AND id=?").get(conversationId,id)?.name;}
+  saveProposal(conversationId,value){this.db.prepare("INSERT INTO app_proposals VALUES(?,?,?) ON CONFLICT(conversation_id,id) DO UPDATE SET payload=excluded.payload").run(conversationId,value.id,JSON.stringify(value));}
+  proposal(conversationId,id){const row=this.db.prepare("SELECT payload FROM app_proposals WHERE conversation_id=? AND id=?").get(conversationId,id);requireExecution(row,"NOT_FOUND","Validated proposal not found",404);return JSON.parse(row.payload);}
+  saveReview({profileId,conversationId=null,kind,context,proposalId=null,payload,expiresAt}){
+    const id=randomUUID();this.db.prepare("INSERT INTO app_reviews VALUES(?,?,?,?,?,?,?,?,NULL,?)").run(id,profileId,conversationId,kind,JSON.stringify(context),proposalId,JSON.stringify(payload),expiresAt,Date.now());
+    return this.review(id,profileId);
+  }
+  review(id,profileId){const row=this.db.prepare("SELECT * FROM app_reviews WHERE id=? AND profile_id=?").get(id,profileId);requireExecution(row,"NOT_FOUND","Review not found",404);return {...row,context:JSON.parse(row.context),payload:JSON.parse(row.payload)};}
+  reviews(profileId){return this.db.prepare("SELECT id,kind,expires_at,validated_at,created_at FROM app_reviews WHERE profile_id=? ORDER BY created_at DESC LIMIT 30").all(profileId);}
+  validateReview(id){this.db.prepare("UPDATE app_reviews SET validated_at=? WHERE id=?").run(Date.now(),id);}
+  track(hash,profileId,reviewId,state){
+    const existing=this.db.prepare("SELECT * FROM app_transactions WHERE hash=?").get(hash);
+    requireExecution(!existing||(existing.profile_id===profileId&&existing.review_id===reviewId),"TRANSACTION_MISMATCH","Transaction belongs to another review",409);
+    this.db.prepare("INSERT INTO app_transactions(hash,profile_id,review_id,status,created_at,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(hash) DO NOTHING").run(hash,profileId,reviewId,state.status,Date.now(),Date.now());
+    this.updateTransaction(hash,state);return this.transaction(hash,profileId);
+  }
+  findTransaction(hash,profileId){return this.db.prepare("SELECT * FROM app_transactions WHERE hash=? AND profile_id=?").get(hash,profileId)??null;}
+  transaction(hash,profileId){const row=this.findTransaction(hash,profileId);requireExecution(row,"NOT_FOUND","Transaction not found",404);return row;}
+  transactions(profileId){return this.db.prepare("SELECT hash,review_id,status,block_number,created_at,updated_at FROM app_transactions WHERE profile_id=? ORDER BY created_at DESC LIMIT 30").all(profileId);}
+  updateTransaction(hash,{status,nonce=null,blockNumber=null,blockHash=null}){this.db.prepare("UPDATE app_transactions SET status=?,nonce=COALESCE(?,nonce),block_number=?,block_hash=?,updated_at=? WHERE hash=?").run(status,nonce,blockNumber,blockHash,Date.now(),hash);}
+  modelQuota(profileId,max=100){
+    const day=Math.floor(Date.now()/86400000),row=this.db.prepare("INSERT INTO app_model_usage VALUES(?,?,1) ON CONFLICT(profile_id,day) DO UPDATE SET hits=hits+1 RETURNING hits").get(profileId,day);
+    requireExecution(row.hits<=max,"DAILY_LIMIT","Daily message limit reached",429);
+  }
   prune(now=Date.now()){
     this.db.prepare("DELETE FROM app_sessions WHERE expires_at<=?").run(now);
     this.db.prepare("DELETE FROM app_revoked_sessions WHERE expires_at<=?").run(now);
     this.db.prepare("DELETE FROM app_limits WHERE window<?").run(Math.floor(now/60000)-60);
+    this.db.prepare("DELETE FROM app_model_usage WHERE day<?").run(Math.floor(now/86400000)-30);
   }
   limit(key,max,now=Date.now()) {
     const window=Math.floor(now/60000),row=this.db.prepare(`INSERT INTO app_limits VALUES(?,?,1) ON CONFLICT(key) DO UPDATE SET
