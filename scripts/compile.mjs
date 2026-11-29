@@ -14,7 +14,7 @@ function collect(directory, sources = {}) {
   return sources;
 }
 
-export function compile({ includeTests = false } = {}) {
+export function compileBuild({ includeTests = false } = {}) {
   const sources = collect("contracts");
   if (includeTests) collect("test/mocks", sources);
   const input = {
@@ -23,7 +23,7 @@ export function compile({ includeTests = false } = {}) {
     settings: {
       optimizer: { enabled: true, runs: 200 },
       evmVersion: "cancun",
-      outputSelection: { "*": { "*": ["abi", "evm.bytecode.object", "evm.deployedBytecode.object", "metadata"] } },
+      outputSelection: { "*": { "": ["ast"], "*": ["abi", "evm.bytecode.object", "evm.deployedBytecode.object", "evm.deployedBytecode.immutableReferences", "metadata"] } },
     },
   };
   const output = JSON.parse(solc.compile(JSON.stringify(input), {
@@ -31,7 +31,7 @@ export function compile({ includeTests = false } = {}) {
       const filename = path.resolve(root, "node_modules", name);
       const modulesRoot = path.resolve(root, "node_modules") + path.sep;
       if (!filename.startsWith(modulesRoot)) return { error: `Invalid import ${name}` };
-      try { return { contents: fs.readFileSync(filename, "utf8") }; }
+      try { const contents = fs.readFileSync(filename, "utf8"); sources[name] = {content: contents}; return { contents }; }
       catch { return { error: `Cannot resolve ${name}` }; }
     },
   }));
@@ -44,8 +44,17 @@ export function compile({ includeTests = false } = {}) {
       if (runtimeSize > 24576 || initSize > 49152) throw new Error(`${name} exceeds EVM deployment size limits`);
     }
   }
-  return output.contracts;
+  const immutableNames = {};
+  function visit(value) {
+    if (!value || typeof value !== "object") return;
+    if (value.nodeType === "VariableDeclaration" && value.mutability === "immutable") immutableNames[value.id] = value.name;
+    for (const child of Object.values(value)) if (Array.isArray(child)) child.forEach(visit); else if (child && typeof child === "object") visit(child);
+  }
+  for (const source of Object.values(output.sources)) visit(source.ast);
+  return {contracts: output.contracts, input, compilerVersion: solc.version(), immutableNames};
 }
+
+export function compile(options) { return compileBuild(options).contracts; }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const contracts = compile();

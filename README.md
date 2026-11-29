@@ -20,6 +20,8 @@ An explicitly requested [full sale](docs/LIQUIDATION.md) returns net USDC to the
 
 [Market references](docs/MARKET_REFERENCES.md) add exact-token Chainlink and CoinGecko observations to private market reads. Zyneth has no stock-market-hours cutoff. Source timestamps and DEX provenance remain explicit; numeric execution-price protection is not activated by this observation layer.
 
+[Mainnet preparation](docs/MAINNET_PREPARATION.md) produces an unsigned five-contract foundation package, complete compiler input, an isolated Base fork rehearsal and a post-deployment receipt/runtime verifier. It includes a separate administrator pause call and no trading activation.
+
 ## Contracts
 
 - `ZynethAssetRegistry`: curated token categories, risk tiers, execution-adapter permissions, and an execution pause. Administration uses two-step ownership transfer. It cannot transfer vault assets.
